@@ -8,11 +8,9 @@ WorkBuddy、CodeBuddy IDE、CodeBuddy CLI 与 VS Code CodeBuddy 插件账号切�
 
 多账号共享登录态，一键切换 WorkBuddy 登录账号。**会话复制**：把当前账号的会话以新 id 复制给目标账号，源账号数据不受影响，云端归属目标账号。**关联会话**：复制过的会话会自动建立跨账号关联，集中查看各账号副本状态，并把新增内容同步过去。
 
-**在线演示**：[打开 GitHub Pages 演示](https://changexbc.github.io/workbuddy-switch/)（只读演示；账号、积分与请求记录均为虚构数据，所有业务操作均已禁用，另含只读的会话悬浮栏演示）
-
 ## 快速开始
 
-前往 [GitHub Releases](https://github.com/changexbc/workbuddy-switch/releases/latest) 下载对应平台的安装包：
+前往 [GitHub Releases](https://github.com/zhujinrun/workbuddy-switch/releases/latest) 下载对应平台的安装包：
 
 | 平台 | 安装包 | 安装方式 |
 | --- | --- | --- |
@@ -136,6 +134,8 @@ Token 统计页按来源展示 Token 总览与趋势、构成占比、活跃热�
 3. 授权后重启本应用生效；设置页「权限检测」可随时验证
 
 ## npm / webui 版本
+
+> 该仓库接手后**不再通过 CI 发布 npm 包**，npm 上的旧版本不会继续更新。下面的命令仅对已发布的旧版本有效；如需最新 webui 版，请从源码构建（`cargo build -p wb-switch-server --release`）。
 
 ```bash
 npm i -g workbuddy-switch

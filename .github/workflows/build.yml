@@ -38,8 +38,6 @@ jobs:
                   "name": "mac-arm64",
                   "os": "macos-14",
                   "target": "aarch64-apple-darwin",
-                  "cli_bin": "wb-switch-darwin-arm64",
-                  "platform_tag": "darwin-arm64",
                   "bundles": "app",
                   "update_os": "macos",
                   "update_arch": "aarch64",
@@ -50,8 +48,6 @@ jobs:
                   "name": "mac-x64",
                   "os": "macos-14",
                   "target": "x86_64-apple-darwin",
-                  "cli_bin": "wb-switch-darwin-x64",
-                  "platform_tag": "darwin-x64",
                   "bundles": "app",
                   "update_os": "macos",
                   "update_arch": "x86_64",
@@ -62,8 +58,6 @@ jobs:
                   "name": "win-x64",
                   "os": "windows-latest",
                   "target": "x86_64-pc-windows-msvc",
-                  "cli_bin": "wb-switch-win32-x64.exe",
-                  "platform_tag": "win32-x64",
                   "bundles": "nsis",
                   "update_os": "windows",
                   "update_arch": "x86_64",
@@ -74,8 +68,6 @@ jobs:
                   "name": "linux-x64",
                   "os": "ubuntu-latest",
                   "target": "x86_64-unknown-linux-gnu",
-                  "cli_bin": "wb-switch-linux-x64",
-                  "platform_tag": "linux-x64",
                   "bundles": "deb,appimage",
                   "update_os": "linux",
                   "update_arch": "x86_64",
@@ -156,52 +148,19 @@ jobs:
             "dmgbuild==1.6.7"
           echo "$DMGBUILD_VENV/bin" >> "$GITHUB_PATH"
 
-      # 前端构建产物（CLI 二进制 rust-embed 嵌入 + Tauri App 使用）
-      - name: Build frontend
-        run: |
-          npm install
-          npm run build
-
-      # CLI 二进制
-      - name: Build server binary
-        shell: bash
-        run: |
-          cargo build -p wb-switch-server --release --target ${{ matrix.target }}
-          mkdir -p dist-bin
-
-      # 打包本平台包并发布到 npm（CLI 二进制走 npm registry，Release 只留桌面 App）
-      # 仅 tag 发布；手动触发（例如只打 Windows 试装包）不得 npm publish。
-      # 仓库变量 PUBLISH_NPM=false 时整段跳过：registry 维护/故障期间仍可把桌面 App 发出去，
-      # 恢复后把变量改回 true 重跑本工作流即可补发 npm（脚本幂等，Release 资产会覆盖）。
-      - name: Publish platform package
-        if: startsWith(github.ref, 'refs/tags/v') && vars.PUBLISH_NPM != 'false'
-        shell: bash
-        env:
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          PKG_DIR="npm/platform/workbuddy-switch-${{ matrix.platform_tag }}"
-          # 用 tag 版本同步 platform 包版本（git 里的可能滞后）
-          VER="${GITHUB_REF_NAME#v}"
-          perl -pi -e "s/\"version\": \"[0-9.]+\"/\"version\": \"$VER\"/" "$PKG_DIR/package.json"
-          mkdir -p "$PKG_DIR/bin"
-          SRC="target/${{ matrix.target }}/release/wb-switch"
-          [ -f "$SRC.exe" ] && SRC="$SRC.exe"
-          cp "$SRC" "$PKG_DIR/bin/${{ matrix.cli_bin }}"
-          cd "$PKG_DIR"
-          printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" > .npmrc
-          npm publish --access public --registry=https://registry.npmjs.org
+      # 前端依赖；产物由 tauri build 的 beforeBuildCommand（npm run build:desktop）生成
+      - name: Install frontend dependencies
+        run: npm ci
 
       # 桌面 App（mac app / nsis exe / deb + AppImage）
-      # 仓库变量 PUBLISH_APP=false 时整段跳过：纯 npm/CLI 改动可只发 npm 不发桌面 App；
-      # 恢复为 true 后重跑本工作流即可幂等补发（与 PUBLISH_NPM 对称）。
       - name: Build desktop app
-        if: vars.PUBLISH_APP != 'false'
         shell: bash
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           AGENT_COMPANION_TARGET: ${{ matrix.target }}
         run: |
+          mkdir -p dist-bin
           VER="${GITHUB_REF_NAME#v}"
           if ! [[ "$VER" =~ ^[0-9] ]]; then
             VER=$(grep '^version' src-tauri/Cargo.toml | head -1 | sed 's/.*"\(.*\)"/\1/')
@@ -232,7 +191,7 @@ jobs:
           fi
 
       - name: Generate updater manifest
-        if: matrix.update_arch != '' && vars.PUBLISH_APP != 'false'
+        if: matrix.update_arch != ''
         shell: bash
         env:
           UPDATE_OS: ${{ matrix.update_os }}
@@ -307,35 +266,15 @@ jobs:
           cp "$MANIFEST" dist-bin/
 
       - uses: actions/upload-artifact@v4
-        if: vars.PUBLISH_APP != 'false'
         with:
           name: ${{ matrix.name }}
           path: dist-bin/
           if-no-files-found: error
 
-  # 所有平台包发布成功后，发布主包（optionalDependencies 引用平台包）
-  publish-main:
-    name: Publish npm main package
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v') && vars.PUBLISH_NPM != 'false'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-      - name: Publish main package
-        env:
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          cd npm
-          printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" > .npmrc
-          npm publish --access public --registry=https://registry.npmjs.org
-
   release:
     name: Publish release assets
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v') && vars.PUBLISH_APP != 'false'
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

@@ -19,8 +19,10 @@ use crate::modules::config::{
 
 /// 应用当前版本（来自 Cargo.toml package.version）。
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const GITHUB_OWNER: &str = "changexbc";
+pub const GITHUB_OWNER: &str = "zhujinrun";
 pub const GITHUB_REPO: &str = "workbuddy-switch";
+/// 接手前的公开仓库 owner，用于迁移旧配置。
+const LEGACY_GITHUB_OWNER: &str = "changexbc";
 
 /// 成功结果缓存有效期（6 小时）。自动轮询（30 分钟）命中缓存，不发网络请求；
 /// 设置页手动检查传 force=true 绕过缓存强制刷新。
@@ -65,8 +67,10 @@ pub fn load_github_config() -> Value {
             }
         }
     }
-    // 旧版本截图/配置曾使用 changexbc/wb-switch；迁移到实际公开仓库。
-    if owner == "changexbc" && repo == "wb-switch" {
+    // 仓库已从 changexbc 迁移到 zhujinrun：旧版本会把旧 owner 写进配置文件，
+    // 这里一次性改写，避免老用户继续读旧仓库的 Release（旧仓库不再发版）。
+    if owner == LEGACY_GITHUB_OWNER && (repo == GITHUB_REPO || repo == "wb-switch") {
+        owner = GITHUB_OWNER.to_string();
         repo = GITHUB_REPO.to_string();
         should_normalize = true;
     }
