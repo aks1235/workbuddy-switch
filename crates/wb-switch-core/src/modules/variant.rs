@@ -213,10 +213,17 @@ impl WbVariant {
     // 本地
     // -----------------------------------------------------------------------
     /// 官方登录态文件路径（两档位同目录、不同文件）。
+    ///
+    /// WorkBuddy 5.13 起把凭据从 `CodeBuddyExtension/Data/Public/auth/` 迁到
+    /// `<data_root>/auth/`（国内版 `~/.workbuddy`，国际版 `~/.workbuddy-ai`）。
+    /// 选路判据与 5.13.1 自带的 `auth-storage-paths.js` 一致：新路径的
+    /// `.info` / `.info.logged-out` / `.info.migrated` 任一存在即认定已迁移，
+    /// 写入新路径；否则回退旧路径，兼容 5.12 及更早版本。
     pub fn auth_file_path(self) -> PathBuf {
-        self.auth_file_path_at(&home_dir(), HostOs::current())
+        self.active_auth_file_path_at(&home_dir(), HostOs::current())
     }
 
+    /// 旧版（≤5.12）登录态路径，保留供回退与测试。
     fn auth_file_path_at(self, home: &Path, os: HostOs) -> PathBuf {
         let dir = match os {
             HostOs::Macos => "Library/Application Support/CodeBuddyExtension/Data/Public/auth",
@@ -224,6 +231,38 @@ impl WbVariant {
             HostOs::Linux => ".local/share/CodeBuddyExtension/Data/Public/auth",
         };
         home.join(dir).join(self.auth_file_name())
+    }
+
+    /// 5.13+ 登录态路径：`<data_root>/auth/<文件名>`。
+    fn new_auth_file_path_at(self, home: &Path) -> PathBuf {
+        home.join(match self {
+            Self::Cn => CN_DATA_ROOT,
+            Self::Ai => AI_DATA_ROOT,
+        })
+        .join("auth")
+        .join(self.auth_file_name())
+    }
+
+    /// 按 WorkBuddy 实际迁移状态选择生效路径。
+    ///
+    /// 5.13.1 的 `resolveAuthFileForSyncRead` 判据：新文件、退出标记、迁移标记
+    /// 三者任一存在即锁定新路径。这样处理后：
+    /// - 已升级到 5.13 并启动过（有 `.migrated` 或新 `.info`）：写新路径，切换生效；
+    /// - 仍是 5.12 或未启动过的新装：写旧路径，由 WorkBuddy 启动迁移逻辑接管。
+    fn active_auth_file_path_at(self, home: &Path, os: HostOs) -> PathBuf {
+        let new_path = self.new_auth_file_path_at(home);
+        let mut logged_out = new_path.as_os_str().to_os_string();
+        logged_out.push(".logged-out");
+        let mut migrated = new_path.as_os_str().to_os_string();
+        migrated.push(".migrated");
+        let settled = new_path.exists()
+            || PathBuf::from(logged_out).exists()
+            || PathBuf::from(migrated).exists();
+        if settled {
+            new_path
+        } else {
+            self.auth_file_path_at(home, os)
+        }
     }
 
     /// 登录态文件名。
@@ -430,24 +469,79 @@ mod tests {
         }
     }
 
-    /// 回归：国内版路径与本模块改造前逐字一致。
+    /// 5.13+ 新路径形态国内版 / 国际版各就各位。
     #[test]
-    fn current_platform_auth_path_keeps_cn_default() {
-        #[cfg(target_os = "macos")]
-        let legacy = home_dir()
-            .join("Library/Application Support/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info");
-        #[cfg(target_os = "windows")]
-        let legacy = home_dir()
-            .join("AppData/Local/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info");
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        let legacy = home_dir()
-            .join(".local/share/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info");
-
-        assert_eq!(WbVariant::Cn.auth_file_path(), legacy);
-        assert_ne!(
-            WbVariant::Cn.auth_file_path(),
-            WbVariant::Ai.auth_file_path()
+    fn new_auth_file_path_uses_data_root_auth() {
+        let home = Path::new("/home/tester");
+        assert_eq!(
+            WbVariant::Cn.new_auth_file_path_at(home),
+            home.join(".workbuddy")
+                .join("auth")
+                .join("workbuddy-desktop.info")
         );
+        assert_eq!(
+            WbVariant::Ai.new_auth_file_path_at(home),
+            home.join(".workbuddy-ai")
+                .join("auth")
+                .join("workbuddy-desktop-ai.info")
+        );
+    }
+
+    /// 迁移判据：无标记时回退旧路径，三种标记任一存在即切到新路径。
+    /// 用独立临时目录，互不干扰，也不依赖本机真实安装状态。
+    #[test]
+    fn active_auth_file_path_follows_migration_state() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "wb-switch-auth-path-test-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let home = root.as_path();
+        let legacy = WbVariant::Cn.auth_file_path_at(home, HostOs::Windows);
+        let new_path = WbVariant::Cn.new_auth_file_path_at(home);
+
+        // 1) 空目录：回退旧路径（5.12 / 未启动过的新装）
+        assert_eq!(
+            WbVariant::Cn.active_auth_file_path_at(home, HostOs::Windows),
+            legacy
+        );
+
+        // 2) 只有新 .file → 新路径
+        std::fs::create_dir_all(new_path.parent().unwrap()).unwrap();
+        std::fs::write(&new_path, b"{}").unwrap();
+        assert_eq!(
+            WbVariant::Cn.active_auth_file_path_at(home, HostOs::Windows),
+            new_path
+        );
+        std::fs::remove_file(&new_path).unwrap();
+
+        // 3) 只有 .migrated → 新路径（本机 5.13.1 的实际形态）
+        let mut migrated = new_path.as_os_str().to_os_string();
+        migrated.push(".migrated");
+        let migrated = std::path::PathBuf::from(migrated);
+        std::fs::write(&migrated, b"{}").unwrap();
+        assert_eq!(
+            WbVariant::Cn.active_auth_file_path_at(home, HostOs::Windows),
+            new_path
+        );
+        std::fs::remove_file(&migrated).unwrap();
+
+        // 4) 只有 .logged-out → 新路径（退出标记同样锁定新路径）
+        let mut logged_out = new_path.as_os_str().to_os_string();
+        logged_out.push(".logged-out");
+        let logged_out = std::path::PathBuf::from(logged_out);
+        std::fs::write(&logged_out, b"").unwrap();
+        assert_eq!(
+            WbVariant::Cn.active_auth_file_path_at(home, HostOs::Windows),
+            new_path
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

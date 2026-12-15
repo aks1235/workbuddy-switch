@@ -504,19 +504,23 @@ mod tests {
     fn auth_file_path_is_expected_location() {
         let p = auth_file_path(WbVariant::Cn);
         let s = p.to_string_lossy();
+        // 5.13 起可能落在 `<home>/.workbuddy/auth/`，旧版为
+        // `CodeBuddyExtension/Data/Public/auth/`；两者都属预期，只校验文件名
+        // 与目录形态，具体选路由 variant.rs 的迁移判据测试覆盖。
         assert!(
-            s.contains("CodeBuddyExtension"),
-            "路径应包含 CodeBuddyExtension: {s}"
-        );
-        assert!(
-            s.ends_with("workbuddy-desktop.info"),
-            "文件名应为 workbuddy-desktop.info: {s}"
+            s.contains("auth") && s.ends_with("workbuddy-desktop.info"),
+            "认证文件路径形态异常: {s}"
         );
 
-        // 国际版：同目录、不同文件
+        // 国际版：文件名不同，且选路相互独立（数据根 .workbuddy / .workbuddy-ai
+        // 各自的迁移标记分开判断），不能沿用旧版「同目录、不同文件」的假设。
         let ai = auth_file_path(WbVariant::Ai);
-        assert_eq!(ai.parent(), p.parent());
-        assert!(ai.to_string_lossy().ends_with("workbuddy-desktop-ai.info"));
+        let ai_s = ai.to_string_lossy();
+        assert!(
+            ai_s.contains("auth") && ai_s.ends_with("workbuddy-desktop-ai.info"),
+            "国际版认证文件路径形态异常: {ai_s}"
+        );
+        assert_ne!(p, ai, "两档位路径应相互独立，不应落在同一文件");
     }
 
     #[test]
