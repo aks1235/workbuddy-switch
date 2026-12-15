@@ -3,8 +3,11 @@ name: test
 # 测试必须独立于发布流程：build.yml 仅由 tag push / workflow_dispatch 触发，
 # 测试若挂在它下面，就只在发版时执行——2026-09 的 Windows「os error 5」回归
 # 正是这样漏到 0.1.43 的。本 workflow 在 push 与 PR 上即触发。
+# push 只对分支生效：打 tag 时同一个 commit 已经在分支上跑过一遍，再跑一次纯属浪费
+# （v0.1.63 就撞上了，refs/heads/main 与 refs/tags/v0.1.63 各起一条流水线）。
 on:
   push:
+    branches: ["**"]
   pull_request:
   workflow_dispatch:
 
@@ -16,26 +19,28 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # macOS 不在任何 CI job 里：GitHub 的 macOS arm64 runner 长期容量不足，job 排队
+  # 15 分钟后会以「not acquired by Runner of type hosted」直接被取消（连续两次复现）。
+  # 因此测试与 lint 全部压到 Linux / Windows，macOS 专属代码只在 build.yml 发版打包时编译。
   rust-tests:
     name: cargo test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
-      # 三平台结果一次跑齐：任一平台失败不阻塞其余平台出结果。
+      # 各平台结果一次跑齐：任一平台失败不阻塞其余平台出结果。
       fail-fast: false
       matrix:
         os:
-          - macos-14
           - ubuntu-latest
           - windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: actions-rust-lang/setup-rust-toolchain@v1
 
       # 与 build.yml 分开的 key 前缀（那边是 release profile 产物），
       # restore-keys 回落到它的缓存，以复用依赖编译产物。
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -47,12 +52,12 @@ jobs:
             ${{ runner.os }}-cargo-
 
       # 只跑 core：零 tauri 依赖，不需要 webkit / npm / 前端 dist。
-      # 不传 --target，用 runner 原生 target——build.yml 的 mac-x64 是 arm runner 上
-      # 交叉编译 x86_64，跑测试需要 Rosetta，不适用于本 job。
+      # 不传 --target，用 runner 原生 target。
       - name: Run tests
         run: cargo test -p wb-switch-core
 
-      # linux 专属 cfg 分支只在 ubuntu 上展开（macOS 侧由 lint job 覆盖）。
+      # 这条 clippy 只在 ubuntu 上跑：lint job 的 clippy 展开的是宿主平台，linux cfg 分支
+      # 需要在这里补一次。（windows cfg 分支目前没有 clippy 门禁，只在 build.yml 打包时编译。）
       # rust-embed 要求 #[folder] 目录存在，先建 dist 占位（前端产物由 build.yml 产出）。
       - name: Clippy (linux cfg)
         if: runner.os == 'Linux'
@@ -60,33 +65,61 @@ jobs:
           mkdir -p dist
           cargo clippy -p wb-switch-core -p wb-switch-server --all-targets --no-deps -- -D warnings
 
-  # 前端类型、格式与 lint 门禁。跑在 macOS 上：clippy 按宿主平台展开 cfg 分支，
-  # 与开发者本机一致，本地全绿即 CI 全绿。linux 专属分支由 rust-tests 的 ubuntu
-  # job 覆盖，windows 分支暂未纳入。
-  # clippy 必须带 --no-deps：vendor/agent-companion 是 path 依赖快照，其告警不归本仓库。
+  # 前端类型、格式、clippy 与 Rust 测试的总门禁。
+  # 曾经跑在 macOS 上（cfg 分支展开与作者本机一致），但 GitHub 的 macOS arm64 runner
+  # 长期容量不足：job 排队 15 分钟后直接以「not acquired by Runner of type hosted」
+  # 取消，连续两次把整条流水线拖红。现改到 ubuntu-latest，并装上 tauri 的 Linux 依赖；
+  # 代价是 clippy 展开 linux cfg 分支，macOS 专属分支只能在 build.yml 发版打包时编译。
+  # vendor/agent-companion 是 path 依赖快照，它的告警不归本仓库：setup-rust-toolchain 默认
+  # 注入 RUSTFLAGS="-D warnings"（对所有 crate 生效，连 path 依赖也逃不掉），这里必须清空。
   lint:
-    name: lint (tsc + fmt + clippy + server tests)
-    runs-on: macos-14
+    name: lint + tests (ubuntu-latest)
+    runs-on: ubuntu-latest
+    env:
+      # tauri-build 会把 externalBin（agent-studio-runtime）从 binaries/ 复制到 target/，
+      # 找不到就 panic（copy_binaries: "Is a directory"）。CI 里只需要编译检查，直接把
+      # externalBin 覆盖成空数组，免得再造占位二进制。真正的 runtime 由 build.yml 产出。
+      TAURI_CONFIG: '{"bundle":{"externalBin":[]}}'
+      # 关掉彩色输出，下面用 grep 按 "path:line:col: warning:" 定位本仓库告警。
+      CARGO_TERM_COLOR: never
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      # tauri-build 编译 wb-switch-rust 需要的系统库（WebKitGTK 4.1 = Ubuntu 24.04）。
+      - name: Install tauri system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf
+
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
 
+      # rustflags 默认为 "-D warnings"，会写进 RUSTFLAGS 作用于整棵依赖图；vendor 快照的
+      # linux 分支有整片 dead_code（只在 macOS 分支被用到），一 deny 就是 19 条 error。
+      # 置空即可；本仓库三个 crate 的告警门禁由下面 Clippy 步骤自行解析输出。
       - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          rustflags: ""
 
-      # 与 rust-tests 相同的 key 前缀，直接复用依赖编译产物。
+      # 独立 key：本 job 会多编译 tauri / webkit 依赖，与 rust-tests 共用 key 会互相覆盖
+      # （同 key 只能存一份缓存）。restore-keys 仍回落到测试缓存的依赖产物。
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-test-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-lint-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
+            ${{ runner.os }}-cargo-lint-
             ${{ runner.os }}-cargo-test-
             ${{ runner.os }}-cargo-
 
@@ -97,25 +130,42 @@ jobs:
       - name: Type-check and build frontend
         run: npm run build
 
-      # tauri-build 还要求 externalBin 存在。这里只放占位文件让编译检查通过；
-      # 真实 runtime 由 build.yml（发版）与 scripts/prepare-agent-companion.mjs 产出。
-      - name: Stub companion runtime binary
-        run: |
-          mkdir -p src-tauri/binaries
-          touch "src-tauri/binaries/agent-studio-runtime-$(rustc -vV | sed -n "s/^host: //p")"
-
       - name: Check formatting
         run: cargo fmt --check -p wb-switch-core -p wb-switch-server -p wb-switch-rust
 
+      # 上面把 action 的 rustflags 清空了，所以这里再加 `-- -D warnings` 会重新把 vendor
+      # 快照的 dead_code 变成 error。改成自己解析 short 格式输出：只有本仓库的
+      # crates/ 与 src-tauri/ 的告警才算失败，vendor/ 的一律忽略。
+      # 失败时把诊断同时写进 job summary 和 annotation：job 日志接口需要仓库 admin 权限
+      # （没有权限只能看到 "exit code 101"），summary / annotation 都能通过公开的
+      # check-runs API 读到，省得为了看几行报错反复重跑。
       - name: Clippy
-        run: cargo clippy -p wb-switch-core -p wb-switch-server -p wb-switch-rust --all-targets --no-deps -- -D warnings
+        run: |
+          set +e
+          cargo clippy -p wb-switch-core -p wb-switch-server -p wb-switch-rust \
+            --all-targets --no-deps --message-format=short 2>&1 | tee clippy.log
+          status=${PIPESTATUS[0]}
+          own=$(grep -E '^(crates|src-tauri)/[^:]+:[0-9]+:[0-9]+: (warning|error)' clippy.log)
+          if [ "$status" -ne 0 ] || [ -n "$own" ]; then
+            { tail -n 25 clippy.log; [ -n "$own" ] && printf '%s\n' "$own"; } > clippy-tail.log
+            msg=$(awk 'NF{printf "%s%%0A", $0}' clippy-tail.log)
+            echo "::error title=clippy failed::${msg}"
+            {
+              echo "### clippy failed"
+              echo '```'
+              tail -n 150 clippy.log
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
 
-      # server 的 8 个测试此前从不运行（rust-tests 只覆盖 core）。
+      # core 的测试由 rust-tests 矩阵覆盖（ubuntu / windows），这里只补 server 与 app。
+      # server 的 8 个测试此前从不运行（rust-tests 只跑 core）。
       - name: Server tests
         run: cargo test -p wb-switch-server
 
       # src-tauri 的 40 个测试此前从不运行（rust-tests 只覆盖 core）。
-      # 前置 dist 与 stub companion binary 已由上方步骤就位。
+      # 前置 dist 已由上方步骤就位；externalBin 已被 TAURI_CONFIG 清空，不需要占位二进制。
       - name: Desktop app tests
         run: cargo test -p wb-switch-rust
 
@@ -124,8 +174,8 @@ jobs:
     name: frontend-tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm

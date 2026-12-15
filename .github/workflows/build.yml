@@ -36,7 +36,7 @@ jobs:
           all_platforms = [
               {
                   "name": "mac-arm64",
-                  "os": "macos-14",
+                  "os": "macos-15",
                   "target": "aarch64-apple-darwin",
                   "bundles": "app",
                   "update_os": "macos",
@@ -46,7 +46,7 @@ jobs:
               },
               {
                   "name": "mac-x64",
-                  "os": "macos-14",
+                  "os": "macos-15-intel",
                   "target": "x86_64-apple-darwin",
                   "bundles": "app",
                   "update_os": "macos",
@@ -99,9 +99,9 @@ jobs:
       matrix: ${{ fromJSON(needs.select-matrix.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
 
@@ -115,7 +115,7 @@ jobs:
 
       # cargo 缓存：依赖 + 编译产物，增量编译大幅提速（Cargo.lock 不变时命中）
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -128,13 +128,13 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
 
       # dmgbuild writes Finder metadata without opening Finder, so DMGs keep
       # their large icons and drag arrow in headless macOS runners.
       - name: Set up Python for dmgbuild
         if: runner.os == 'macOS'
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
@@ -160,34 +160,56 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           AGENT_COMPANION_TARGET: ${{ matrix.target }}
         run: |
-          mkdir -p dist-bin
-          VER="${GITHUB_REF_NAME#v}"
-          if ! [[ "$VER" =~ ^[0-9] ]]; then
-            VER=$(grep '^version' src-tauri/Cargo.toml | head -1 | sed 's/.*"\(.*\)"/\1/')
-          fi
-          BUNDLE_ROOT="target/${{ matrix.target }}/release/bundle"
-          # cargo cache 会保留旧 NSIS/DMG/AppImage；不清理就会把 0.1.17 一类产物带进 Release。
-          rm -rf "$BUNDLE_ROOT"
-          npm run tauri -- build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
-          echo "bundle after build:"
-          find "$BUNDLE_ROOT" -type f | sort || true
-          if [ "${{ matrix.bundles }}" = "nsis" ]; then
-            STALE=$(find "$BUNDLE_ROOT" -type f -name '*-setup.exe' ! -name "workbuddy-switch_${VER}_x64-setup.exe" || true)
-            if [ -n "$STALE" ]; then
-              echo "error: stale Windows installer still present:" >&2
-              printf '%s\n' "$STALE" >&2
-              exit 1
+          # 失败时把日志尾部写进 annotation + summary：job 日志接口需要仓库 admin 权限，
+          # 这两个通道匿名可读。否则线上失败只能看到一句 "exit code 1"。
+          run_build() {
+            set -e
+            mkdir -p dist-bin
+            VER="${GITHUB_REF_NAME#v}"
+            if ! [[ "$VER" =~ ^[0-9] ]]; then
+              VER=$(grep '^version' src-tauri/Cargo.toml | head -1 | sed 's/.*"\(.*\)"/\1/')
             fi
-            test -f "$BUNDLE_ROOT/nsis/workbuddy-switch_${VER}_x64-setup.exe"
-          fi
-          find "$BUNDLE_ROOT" -type f \
-            \( -name '*.dmg' -o -name '*.exe' -o -name '*.msi' -o -name '*.deb' \
-            -o -name '*.AppImage' \) \
-            -exec cp {} dist-bin/ \;
-          # mac：纯命令行打 dmg（CI 无 Finder，Tauri 自带的 bundle_dmg.sh 会失败）
-          if [ "${{ matrix.bundles }}" = "app" ]; then
-            sh scripts/make-dmg.sh "$VER" "${{ matrix.update_arch }}" "target/${{ matrix.target }}/release/bundle/macos/workbuddy-switch.app"
-            cp "workbuddy-switch_${VER}_${{ matrix.update_arch }}.dmg" dist-bin/
+            BUNDLE_ROOT="target/${{ matrix.target }}/release/bundle"
+            # cargo cache 会保留旧 NSIS/DMG/AppImage；不清理就会把 0.1.17 一类产物带进 Release。
+            rm -rf "$BUNDLE_ROOT"
+            npm run tauri -- build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+            echo "bundle after build:"
+            find "$BUNDLE_ROOT" -type f | sort || true
+            if [ "${{ matrix.bundles }}" = "nsis" ]; then
+              STALE=$(find "$BUNDLE_ROOT" -type f -name '*-setup.exe' ! -name "workbuddy-switch_${VER}_x64-setup.exe" || true)
+              if [ -n "$STALE" ]; then
+                echo "error: stale Windows installer still present:" >&2
+                printf '%s\n' "$STALE" >&2
+                exit 1
+              fi
+              test -f "$BUNDLE_ROOT/nsis/workbuddy-switch_${VER}_x64-setup.exe"
+            fi
+            find "$BUNDLE_ROOT" -type f \
+              \( -name '*.dmg' -o -name '*.exe' -o -name '*.msi' -o -name '*.deb' \
+              -o -name '*.AppImage' \) \
+              -exec cp {} dist-bin/ \;
+            # mac：纯命令行打 dmg（CI 无 Finder，Tauri 自带的 bundle_dmg.sh 会失败）
+            if [ "${{ matrix.bundles }}" = "app" ]; then
+              sh scripts/make-dmg.sh "$VER" "${{ matrix.update_arch }}" "target/${{ matrix.target }}/release/bundle/macos/workbuddy-switch.app"
+              cp "workbuddy-switch_${VER}_${{ matrix.update_arch }}.dmg" dist-bin/
+            fi
+          }
+          set +e
+          run_build 2>&1 | tee build.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            tail -n 40 build.log > build-err.log
+            msg=$(awk 'NF{printf "%s%%0A", $0}' build-err.log)
+            echo "::error title=desktop build failed::${msg}"
+            {
+              echo "### desktop build failed (exit $status)"
+              echo '```'
+              tail -n 250 build.log
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            df -h || true
+            free -h || true
+            exit "$status"
           fi
 
       - name: Generate updater manifest
@@ -265,7 +287,7 @@ jobs:
           test -f "$MANIFEST"
           cp "$MANIFEST" dist-bin/
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.name }}
           path: dist-bin/
@@ -277,9 +299,9 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: artifacts
           merge-multiple: true
@@ -291,6 +313,6 @@ jobs:
         run: python3 scripts/merge-update-manifests.py artifacts
 
       - name: Upload to GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: artifacts/*
