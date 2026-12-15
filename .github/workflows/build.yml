@@ -36,7 +36,10 @@ jobs:
           all_platforms = [
               {
                   "name": "mac-arm64",
-                  "os": "macos-15",
+                  # 在 Intel runner 上交叉编译 arm64：macOS arm64 hosted runner 容量不足，
+                  # 连续多次在 15 分钟内拿不到机器。target 仍是 aarch64-apple-darwin，
+                  # 产物为原生 arm64 二进制，不是 Rosetta 转译版本。
+                  "os": "macos-15-intel",
                   "target": "aarch64-apple-darwin",
                   "bundles": "app",
                   "update_os": "macos",
@@ -173,6 +176,13 @@ jobs:
             # cargo cache 会保留旧 NSIS/DMG/AppImage；不清理就会把 0.1.17 一类产物带进 Release。
             rm -rf "$BUNDLE_ROOT"
             npm run tauri -- build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+            # 交叉编译换成 Intel runner 后，显式确认主二进制仍是 arm64，避免误发 x86_64 包。
+            if [ "${{ matrix.name }}" = "mac-arm64" ]; then
+              ARM_BIN=$(find "$BUNDLE_ROOT/macos/workbuddy-switch.app/Contents/MacOS" -maxdepth 1 -type f -print -quit)
+              test -n "$ARM_BIN"
+              file "$ARM_BIN"
+              file "$ARM_BIN" | grep -q 'arm64'
+            fi
             echo "bundle after build:"
             find "$BUNDLE_ROOT" -type f | sort || true
             if [ "${{ matrix.bundles }}" = "nsis" ]; then
