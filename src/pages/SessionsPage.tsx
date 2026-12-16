@@ -31,6 +31,17 @@ const CLIENTS: { id: SessionGroupClient; title: string; description: string }[] 
   { id: "codebuddyIde", title: "CodeBuddy IDE", description: "国内版 / 国际版独立分组" },
 ];
 
+interface GroupsSnapshot {
+  groups: SessionGroupSummary[];
+  storeStatus: "missing" | "ready" | "unavailable";
+  storeError: string | null;
+}
+/**
+ * 关联会话列表的模块级缓存。keep-alive 正常命中时页面不会重挂载，这里作兜底：
+ * 万一因 HMR / 路由结构变化导致重挂载，先显示上次结果再后台刷新，避免「切换就等半天」。
+ */
+const groupsCache = new Map<string, GroupsSnapshot>();
+
 export default function SessionsPage() {
   const { accounts, fetchAll } = useAccountsStore();
   const [client, setClient] = useState<SessionGroupClient>("workbuddy");
@@ -39,6 +50,8 @@ export default function SessionsPage() {
   const [storeStatus, setStoreStatus] = useState<"missing" | "ready" | "unavailable">("missing");
   const [storeError, setStoreError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  /** 有缓存时的后台静默刷新：不遮挡列表，仅让刷新按钮转圈。 */
+  const [refreshing, setRefreshing] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
   const [detail, setDetail] = useState<SessionGroupDetail | null>(null);
@@ -128,12 +141,23 @@ export default function SessionsPage() {
   const reloadGroups = useCallback(async () => {
     const key = `${client}:${scope ?? "all"}`;
     const requestId = ++listRequestId.current;
-    setLoading(true);
+    // 有缓存先用它渲染（不回骨架屏），后台静默刷新；仅在刷新按钮上显示转圈。
+    const cached = groupsCache.get(key);
+    if (cached) {
+      setGroups(cached.groups);
+      setStoreStatus(cached.storeStatus);
+      setStoreError(cached.storeError);
+      setLoading(false);
+      setRefreshing(true);
+    } else {
+      setLoading(true);
+    }
     setLoadError(null);
-    setStoreError(null);
+    if (!cached) setStoreError(null);
     try {
       const result = await api.listSessionGroups(client, scope);
       if (`${contextRef.current.client}:${contextRef.current.scope ?? "all"}` !== key || listRequestId.current !== requestId) return;
+      groupsCache.set(key, { groups: result.groups, storeStatus: result.storeStatus, storeError: result.storeError ?? null });
       setGroups(result.groups);
       setStoreStatus(result.storeStatus);
       setStoreError(result.storeError ?? null);
@@ -142,7 +166,10 @@ export default function SessionsPage() {
       setGroups([]);
       setLoadError(api.asError(error));
     } finally {
-      if (`${contextRef.current.client}:${contextRef.current.scope ?? "all"}` === key && listRequestId.current === requestId) setLoading(false);
+      if (`${contextRef.current.client}:${contextRef.current.scope ?? "all"}` === key && listRequestId.current === requestId) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
   }, [client, scope]);
 
@@ -150,7 +177,17 @@ export default function SessionsPage() {
     let live = true;
     const requestId = ++listRequestId.current;
     const key = listContextKey;
-    setLoading(true);
+    // 重挂载/切换档位时先显示缓存列表（不回骨架屏），请求完成后静默覆盖。
+    const cached = groupsCache.get(key);
+    if (cached) {
+      setGroups(cached.groups);
+      setStoreStatus(cached.storeStatus);
+      setStoreError(cached.storeError);
+      setLoading(false);
+      setRefreshing(true);
+    } else {
+      setLoading(true);
+    }
     setLoadError(null);
     setDetail(null);
     setSelectedGroupId(null);
@@ -159,6 +196,7 @@ export default function SessionsPage() {
     setUnifyLoading(null);
     api.listSessionGroups(client, scope).then((result) => {
       if (!live || listRequestId.current !== requestId || `${contextRef.current.client}:${contextRef.current.scope ?? "all"}` !== key) return;
+      groupsCache.set(key, { groups: result.groups, storeStatus: result.storeStatus, storeError: result.storeError ?? null });
       setGroups(result.groups);
       setStoreStatus(result.storeStatus);
       setStoreError(result.storeError ?? null);
@@ -167,7 +205,10 @@ export default function SessionsPage() {
       setGroups([]);
       setLoadError(api.asError(error));
     }).finally(() => {
-      if (live && listRequestId.current === requestId && `${contextRef.current.client}:${contextRef.current.scope ?? "all"}` === key) setLoading(false);
+      if (live && listRequestId.current === requestId && `${contextRef.current.client}:${contextRef.current.scope ?? "all"}` === key) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     });
     return () => { live = false; };
   }, [client, scope, listContextKey]);
@@ -517,7 +558,7 @@ export default function SessionsPage() {
               <p className="mt-2 max-w-2xl text-sm leading-6 text-muted-foreground">统一管理各账号下的会话副本，按需复制或同步。</p>
             </div>
             <div className="flex max-w-full flex-wrap items-center justify-end gap-2">
-              <Button variant="outline" size="sm" className="shrink-0" onClick={() => void (selectedGroupId ? reloadSelectedGroup() : reloadGroups())} disabled={loading || detailLoading}><RefreshCw className={loading ? "animate-spin" : undefined} />刷新</Button>
+              <Button variant="outline" size="sm" className="shrink-0" onClick={() => void (selectedGroupId ? reloadSelectedGroup() : reloadGroups())} disabled={loading || refreshing || detailLoading}><RefreshCw className={loading || refreshing ? "animate-spin" : undefined} />刷新</Button>
               <AddLinkedSessionDialog client={client} disabled={loading} onDone={() => void (selectedGroupId ? reloadSelectedGroup() : reloadGroups())} requestRestartConfirm={(actionLabel, run) => setRestartPrompt({ actionLabel, run })} />
             </div>
           </div>
@@ -678,6 +719,10 @@ function AddLinkedSessionDialog({ client, disabled, onDone, requestRestartConfir
   function blockDismissWhileBusy(event: { preventDefault: () => void }) {
     // 遮罩写明执行中不可关闭；只藏关闭按钮挡不住 Esc 和点遮罩。
     if (busy) event.preventDefault();
+  }
+  function blockOutsideDismiss(event: { preventDefault: () => void }) {
+    // 与修复弹框一致：点弹框外空白处不关闭，只走「取消」/右上角 X（Esc 仍遵循 busy 门控）。
+    event.preventDefault();
   }
   function openChange(next: boolean) {
     if (!next) {
@@ -847,7 +892,7 @@ function AddLinkedSessionDialog({ client, disabled, onDone, requestRestartConfir
         <Button size="sm" className="shrink-0 bg-brand text-brand-foreground hover:bg-brand/90" disabled={disabled || !supported} title={supported ? "新增关联会话" : unsupportedTitle}><Link2 />新增关联会话</Button>
       </DialogTrigger>
     </span>
-    <DialogContent showCloseButton={!busy} onEscapeKeyDown={blockDismissWhileBusy} onPointerDownOutside={blockDismissWhileBusy} onInteractOutside={blockDismissWhileBusy} className="flex max-h-[min(90vh,calc(100vh-2rem))] min-w-0 flex-col overflow-hidden">
+    <DialogContent showCloseButton={!busy} onEscapeKeyDown={blockDismissWhileBusy} onPointerDownOutside={blockOutsideDismiss} onInteractOutside={blockOutsideDismiss} className="flex max-h-[min(90vh,calc(100vh-2rem))] min-w-0 flex-col overflow-hidden">
       <DialogHeader className="shrink-0">
         <DialogTitle>新增关联会话</DialogTitle>
         <DialogDescription>选择一个来源账号的会话，复制到目标账号并建立关联。</DialogDescription>

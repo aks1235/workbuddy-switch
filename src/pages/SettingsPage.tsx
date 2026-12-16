@@ -34,6 +34,7 @@ import { displayName } from "@/lib/account-display";
 import * as api from "@/lib/api";
 import { canPersistErrorLog } from "@/lib/error-report";
 import { setSessionsNavEnabled, useSessionsNavEnabled } from "@/lib/nav-prefs";
+import { notifyRateLimitConfigChanged } from "@/lib/rate-limit-config";
 import { setDefaultArchiveSyncEnabled, useDefaultArchiveSyncEnabled } from "@/lib/sync-prefs";
 import { getThemePreference, setThemePreference, type ThemePreference } from "@/lib/theme";
 import { SUPPORTED_TOOLS, setToolEnabled, useSupportedTools, type ToolId } from "@/lib/supported-tools";
@@ -1951,7 +1952,9 @@ function RateLimitCard() {
     setBusy(true);
     try {
       // 整个配置一起提交：只带 enabled 会把「卸载过」标记冲掉，重启后 hook 又被自动装回。
-      setConfig(await api.saveRateLimitConfig({ ...config, enabled }));
+      const saved = await api.saveRateLimitConfig({ ...config, enabled });
+      setConfig(saved);
+      notifyRateLimitConfigChanged({ enabled: saved.enabled });
       toast.success(enabled ? "限额监听已开启" : "限额监听已关闭");
     } catch (e) {
       setConfig(previous);

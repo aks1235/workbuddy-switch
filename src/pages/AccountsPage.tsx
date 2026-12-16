@@ -46,6 +46,8 @@ import { OAuthLoginDialog } from "@/components/oauth-login-dialog";
 import { SwitchAccountDialog } from "@/components/switch-account-dialog";
 import { VscodeSwitchAccountDialog } from "@/components/vscode-switch-account-dialog";
 import * as api from "@/lib/api";
+import { usePageActive } from "@/lib/page-active";
+import { RATE_LIMIT_CONFIG_CHANGED_EVENT } from "@/lib/rate-limit-config";
 import { useVisibleInterval } from "@/lib/use-visible-interval";
 import {
   accountVariant,
@@ -211,6 +213,8 @@ export default function AccountsPage() {
    * `null` = 配置尚未读到，不得按默认 true 先扫一轮（关闭开关后进账号页会闪 chip / 误请求）。
    */
   const [rateLimitEnabled, setRateLimitEnabled] = useState<boolean | null>(null);
+  /** 页面被 keep-alive 隐藏时暂停轮询；切回时再重新读取配置。 */
+  const pageActive = usePageActive();
   /**
    * 各客户端状态（CLI / CodeBuddy IDE / VS Code / JetBrains）放在 store 里：
    * 账号页每次进入都会重挂载，局部 state 会被重置为 `null`，界面先按「未接入」
@@ -543,9 +547,22 @@ export default function AccountsPage() {
     true,
   );
 
-  // 「限额监听」开关（设置页）：关闭后不再发起扫描；开关状态来自后端配置文件，
-  // 设置页改完返回账号页会重新挂载并读到新值。
+  // 设置页保存限额配置后即时同步开关：页面被 keep-alive 隐藏时也能立刻停下/恢复轮询，
+  // 不必等切回账号页重新读取配置。
   useEffect(() => {
+    const onChanged = (event: Event) => {
+      const enabled = (event as CustomEvent<{ enabled?: boolean }>).detail?.enabled;
+      if (typeof enabled === "boolean") setRateLimitEnabled(enabled);
+    };
+    window.addEventListener(RATE_LIMIT_CONFIG_CHANGED_EVENT, onChanged);
+    return () => window.removeEventListener(RATE_LIMIT_CONFIG_CHANGED_EVENT, onChanged);
+  }, []);
+
+  // 「限额监听」开关（设置页）：关闭后不再发起扫描；开关状态来自后端配置文件。
+  // 页面被 keep-alive 缓存不会重挂载，因此每次切回账号页（active 变为 true）都重新读取，
+  // 保证设置页改完返回后立即生效。
+  useEffect(() => {
+    if (!pageActive) return;
     let cancelled = false;
     void api
       .getRateLimitConfig()
@@ -559,7 +576,7 @@ export default function AccountsPage() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [pageActive]);
 
   // 只给尚未缓存的账号拉积分；切回首页不重复请求。点「刷新积分」才强制更新。
   useEffect(() => {

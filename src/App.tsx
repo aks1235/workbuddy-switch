@@ -1,10 +1,12 @@
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { toast } from "sonner";
-import { BrowserRouter, HashRouter, Navigate, NavLink, Outlet, Route, Routes } from "react-router-dom";
+import { BrowserRouter, HashRouter, Navigate, NavLink, Route, Routes, useLocation, useOutlet } from "react-router-dom";
 import { ArrowUp, Link2, Loader2, MessagesSquare, Play, Settings, Sparkles, User } from "lucide-react";
 
 import { cn } from "@/lib/utils";
 import * as api from "@/lib/api";
+import { PageActiveContext } from "@/lib/page-active";
+import { closeAllOverlays } from "@/lib/overlay-dismiss";
 import AccountsPage from "@/pages/AccountsPage";
 import SessionsPage from "@/pages/SessionsPage";
 import CreditStatsPage from "@/pages/CreditStatsPage";
@@ -218,6 +220,62 @@ function UpdateCenter({ running }: { running: boolean | undefined }) {
   );
 }
 
+/**
+ * 页面级 keep-alive：按路径缓存已访问过的路由 element，切走时仅以 display:none 隐藏，
+ * 不卸载组件。这样切回页面时内部 state 与已加载数据都还在，不再重新挂载、重新拉接口。
+ *
+ * 关键点：只缓存**首次**进入该路径时的 outlet element，切回时不覆盖。React Router 7 的
+ * useOutlet() 每次渲染都会生成带内部 key 的新 element，若用它覆盖缓存，React 会认为这个
+ * div 的 children 换了元素而重新挂载页面组件——表现为「切回来又重新加载半天」。缓存首份
+ * 稳定的 element 引用，React 便能完整复用 fiber，页面 state 原样保留。
+ * 各页面均不读取 location/params（内部状态足以渲染），因此复用首份 element 是安全的。
+ * 页面通过 `usePageActive()` 感知激活状态，在隐藏时暂停定时器与轮询。
+ * 通配路由 `<Route path="*">` 位于 Layout 之外，不会被缓存（缓存后的 Navigate 不会再次触发）。
+ */
+function KeepAliveOutlet() {
+  const location = useLocation();
+  const outlet = useOutlet();
+  const cache = useRef(new Map<string, ReactNode>());
+  const pathname = location.pathname;
+
+  if (outlet && !cache.current.has(pathname)) cache.current.set(pathname, outlet);
+
+  return (
+    <>
+      {Array.from(cache.current.entries()).map(([path, element]) => {
+        const active = path === pathname;
+        return (
+          <div key={path} className="h-full" style={{ display: active ? undefined : "none" }}>
+            <PageActiveContext.Provider value={active}>{element}</PageActiveContext.Provider>
+          </div>
+        );
+      })}
+    </>
+  );
+}
+
+/**
+ * 路由切换时关闭残留浮层。
+ *
+ * keep-alive 缓存下页面切走只做隐藏、不会卸载，而 Radix Dialog / AlertDialog /
+ * DropdownMenu / Popover / Select / Tooltip / HoverCard 的 Portal 挂在 document.body 上，
+ * 不随页面隐藏。若切换发生在浮层打开期间（历史回退、键盘导航或程序化跳转），遮罩与焦点锁
+ * 会留在新页面上。各 UI 基础组件的 Root 已通过 `useOverlayRoot` 登记关闭回调，这里在
+ * pathname 变化时统一关闭。
+ *
+ * 用 useLayoutEffect 在浏览器绘制新页面前触发，避免残留浮层闪一帧。
+ */
+function CloseOverlaysOnRouteChange() {
+  const { pathname } = useLocation();
+  const previousPathname = useRef(pathname);
+  useLayoutEffect(() => {
+    if (previousPathname.current === pathname) return;
+    previousPathname.current = pathname;
+    closeAllOverlays();
+  }, [pathname]);
+  return null;
+}
+
 function Layout() {
   const running = useAccountsStore((s) => s.status?.running);
   const hasUnifiedTitleBar = api.isMacOSDesktop();
@@ -330,7 +388,8 @@ function Layout() {
           hasUnifiedTitleBar && "pt-16 [&>div]:pt-4",
         )}
       >
-        <Outlet />
+        <CloseOverlaysOnRouteChange />
+        <KeepAliveOutlet />
       </main>
     </div>
   );
@@ -349,8 +408,9 @@ export default function App() {
             <Route path="/credit-stats" element={<CreditStatsPage />} />
             <Route path="/token-stats" element={<TokenStatsPage />} />
             <Route path="/settings" element={<SettingsPage />} />
-            <Route path="*" element={<Navigate to="/" replace />} />
           </Route>
+          {/* 通配重定向放在 Layout 外，避免被 KeepAliveOutlet 缓存后不再触发。 */}
+          <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
         <Toaster />
       </Router>

@@ -15,6 +15,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSepara
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { CodeBuddyCnIdeMark, CodeBuddyMark, JetbrainsMark, VscodeExtMark, WorkBuddyMark } from "@/components/product-marks";
 import type { ToolId } from "@/lib/supported-tools";
+import { usePageActive } from "@/lib/page-active";
 import { cn } from "@/lib/utils";
 import { accountIdentity, displayName } from "@/lib/account-display";
 import { avatarTone } from "@/lib/avatar-tone";
@@ -414,15 +415,18 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onShowInf
   const toolEnabled = (id: ToolId) => enabledTools?.[id] !== false;
   const [resourcesOpen, setResourcesOpen] = useState(false);
   const [now, setNow] = useState(() => Date.now());
+  const pageActive = usePageActive();
   /**
    * 限额图标要随官方恢复时刻自动消失（AC3），所以本地每秒走一次时钟。
-   * 只在确实有受限模型时才开定时器，普通卡片不引入额外开销。
+   * 只在确实有受限模型且页面处于激活状态时才开定时器：普通卡片不引入额外开销，
+   * 被 keep-alive 隐藏的页面也不在后台空转。
    */
   useEffect(() => {
-    if (!rateLimits?.length) return;
+    if (!rateLimits?.length || !pageActive) return;
+    setNow(Date.now());
     const timer = window.setInterval(() => setNow(Date.now()), 1_000);
     return () => window.clearInterval(timer);
-  }, [rateLimits]);
+  }, [rateLimits, pageActive]);
   const name = displayName(account);
   const expired = typeof account.expiresAt === "number" && account.expiresAt < Date.now();
   const avatarClass = avatarTone(name);
