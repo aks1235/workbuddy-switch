@@ -124,6 +124,10 @@ pub struct RepairResult {
     pub bodies_moved: usize,
     /// 因目标目录已存在同名正文而跳过的数量（会话 cwd 已更新，正文未迁移）。
     pub bodies_skipped: usize,
+    /// 一并迁移的会话关联数据项数（`<sid>/` 子代理目录、rollback/acp 等附属文件）。
+    pub sidecars_moved: usize,
+    /// 因目标已存在同名项而跳过的关联数据项数（详见 restore_notes）。
+    pub sidecars_skipped: usize,
     pub snapshots_updated: usize,
     pub snapshot_files_updated: Vec<String>,
     /// 恢复清单：备份路径 + 每条会话的旧 cwd，便于人工回退。
@@ -862,12 +866,26 @@ pub fn apply_repair_for_user(
     apply_repair_in(&variant.data_root(), &store_dir(), variant, overrides, uid)
 }
 
-/// 跨卷安全移动正文：优先 `rename`，失败时退化为「复制 → 落盘 → 删源」。
+/// 跨卷安全移动文件或目录：优先 `rename`，失败时退化为「复制 → 落盘 → 删源」。
 /// 复制或落盘失败会清理半成品目标，避免源与目标同时残缺。
-fn move_body_file(src: &Path, dest: &Path) -> Result<(), String> {
+fn move_path(src: &Path, dest: &Path) -> Result<(), String> {
     match std::fs::rename(src, dest) {
         Ok(()) => Ok(()),
         Err(rename_err) => {
+            if src.is_dir() {
+                if let Err(copy_err) = copy_dir_recursive(src, dest) {
+                    let _ = std::fs::remove_dir_all(dest);
+                    return Err(format!(
+                        "重命名失败（{rename_err}），目录复制回退也失败：{copy_err}"
+                    ));
+                }
+                if let Err(e) = std::fs::remove_dir_all(src) {
+                    // 源仍在时保留目标会产生重复目录，回滚刚复制的目标以保持单一来源。
+                    let _ = std::fs::remove_dir_all(dest);
+                    return Err(format!("复制成功但无法删除源目录：{e}"));
+                }
+                return Ok(());
+            }
             if let Err(copy_err) = std::fs::copy(src, dest) {
                 return Err(format!(
                     "重命名失败（{rename_err}），复制回退也失败：{copy_err}"
@@ -885,6 +903,60 @@ fn move_body_file(src: &Path, dest: &Path) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+/// 递归复制目录（`move_path` 跨卷回退用）。
+fn copy_dir_recursive(src: &Path, dest: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
+    let entries = std::fs::read_dir(src).map_err(|e| e.to_string())?;
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let file_type = entry.file_type().map_err(|e| e.to_string())?;
+        let target = dest.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_recursive(&entry.path(), &target)?;
+        } else if file_type.is_file() {
+            std::fs::copy(entry.path(), &target).map_err(|e| e.to_string())?;
+            sync_file(&target).map_err(|e| e.to_string())?;
+        } else {
+            return Err(format!("不支持的文件类型：{}", entry.path().display()));
+        }
+    }
+    Ok(())
+}
+
+/// 确保目标工作区正文目录存在。
+fn ensure_dir(dir: &Path) -> Result<(), String> {
+    if !dir.exists() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("创建正文目录失败：{e}"))?;
+    }
+    Ok(())
+}
+
+/// 收集会话的关联数据项：`<sid>/` 目录（子代理记录等）与 `<sid>.*` 附属文件
+/// （`file-rollback.ndjson`、`acp-session.json` 等），不包含主正文 `<sid>.jsonl`。
+fn session_sidecars(old_dir: &Path, session_id: &str) -> Vec<(String, PathBuf)> {
+    let body_name = format!("{session_id}.jsonl");
+    let prefix = format!("{session_id}.");
+    let Ok(entries) = std::fs::read_dir(old_dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let matches_session =
+            name == session_id || (name.starts_with(&prefix) && name != body_name);
+        if !matches_session {
+            continue;
+        }
+        let path = entry.path();
+        if !path.is_file() && !path.is_dir() {
+            continue;
+        }
+        out.push((name, path));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
 }
 
 /// 数据库补偿回滚：把所有已更新会话的 cwd 恢复为修改前的值。
@@ -917,7 +989,7 @@ fn rollback_after_failure(
 ) -> String {
     let mut problems: Vec<String> = Vec::new();
     for (from, to) in moved.iter().rev() {
-        if let Err(e) = move_body_file(to, from) {
+        if let Err(e) = move_path(to, from) {
             problems.push(format!(
                 "回移正文失败 {} -> {}：{e}",
                 to.display(),
@@ -1062,41 +1134,60 @@ fn apply_repair_in(
         tx.commit().map_err(|e| format!("提交事务失败：{e}"))?;
     }
 
-    // 3) 正文迁移：记录已迁移项，失败时回移正文并补偿回滚数据库。
+    // 3) 正文与关联数据迁移：记录已迁移项，失败时回移并补偿回滚数据库。
     let projects = data_root.join("projects");
     let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut bodies_moved = 0usize;
     let mut bodies_skipped = 0usize;
+    let mut sidecars_moved = 0usize;
+    let mut sidecars_skipped = 0usize;
     let mut skipped_notes: Vec<String> = Vec::new();
     let move_result = (|| -> Result<(), String> {
         for item in &items {
             let Some(old_dir) = find_body_dir(&projects, &item.old_cwd) else {
                 continue;
             };
+            let new_dir = projects.join(workspace_slug(&item.new_cwd));
+
+            // 主正文 <sid>.jsonl
             let body = old_dir.join(format!("{}.jsonl", item.session_id));
-            if !body.is_file() {
-                continue;
+            if body.is_file() {
+                ensure_dir(&new_dir)?;
+                let dest = new_dir.join(format!("{}.jsonl", item.session_id));
+                if dest.exists() {
+                    // 目标已有同名正文：不覆盖，避免丢失数据；记入恢复清单交由人工处理。
+                    bodies_skipped += 1;
+                    skipped_notes.push(format!(
+                        "{}: 正文未迁移（目标已存在同名文件）：{}",
+                        item.session_id,
+                        dest.display()
+                    ));
+                } else {
+                    move_path(&body, &dest)
+                        .map_err(|e| format!("迁移会话 {} 正文失败：{e}", item.session_id))?;
+                    moved.push((body, dest));
+                    bodies_moved += 1;
+                }
             }
-            let slug = workspace_slug(&item.new_cwd);
-            let new_dir = projects.join(&slug);
-            if !new_dir.exists() {
-                std::fs::create_dir_all(&new_dir).map_err(|e| format!("创建正文目录失败：{e}"))?;
+
+            // 关联数据：<sid>/ 子代理目录与 <sid>.* 附属文件（rollback / acp 等）。
+            for (name, src) in session_sidecars(&old_dir, &item.session_id) {
+                ensure_dir(&new_dir)?;
+                let dest = new_dir.join(&name);
+                if dest.exists() {
+                    sidecars_skipped += 1;
+                    skipped_notes.push(format!(
+                        "{}: 关联数据未迁移（目标已存在同名项）：{}",
+                        item.session_id,
+                        dest.display()
+                    ));
+                    continue;
+                }
+                move_path(&src, &dest)
+                    .map_err(|e| format!("迁移会话 {} 关联数据失败：{e}", item.session_id))?;
+                moved.push((src, dest));
+                sidecars_moved += 1;
             }
-            let dest = new_dir.join(format!("{}.jsonl", item.session_id));
-            if dest.exists() {
-                // 目标已有同名正文：不覆盖，避免丢失数据；记入恢复清单交由人工处理。
-                bodies_skipped += 1;
-                skipped_notes.push(format!(
-                    "{}: 正文未迁移（目标已存在同名文件）：{}",
-                    item.session_id,
-                    dest.display()
-                ));
-                continue;
-            }
-            move_body_file(&body, &dest)
-                .map_err(|e| format!("迁移会话 {} 正文失败：{e}", item.session_id))?;
-            moved.push((body, dest));
-            bodies_moved += 1;
         }
         Ok(())
     })();
@@ -1113,7 +1204,7 @@ fn apply_repair_in(
 
     let mut restore_notes = vec![
         format!("数据库备份：{}", backup.display()),
-        "如需回退：关闭 WorkBuddy 后用备份覆盖 workbuddy.db，并把正文 jsonl 移回原工作区目录"
+        "如需回退：关闭 WorkBuddy 后用备份覆盖 workbuddy.db，并把正文与关联数据移回原工作区目录"
             .to_string(),
     ];
     restore_notes.extend(skipped_notes);
@@ -1130,6 +1221,8 @@ fn apply_repair_in(
         sessions_updated: items.len(),
         bodies_moved,
         bodies_skipped,
+        sidecars_moved,
+        sidecars_skipped,
         snapshots_updated,
         snapshot_files_updated,
         restore_notes,
@@ -1485,6 +1578,8 @@ mod tests {
                 sessions_updated: 2,
                 bodies_moved: 1,
                 bodies_skipped: 0,
+                sidecars_moved: 0,
+                sidecars_skipped: 0,
                 snapshots_updated: 3,
                 snapshot_files_updated: vec![],
                 restore_notes: vec![],
@@ -2067,6 +2162,119 @@ mod tests {
     }
 
     #[test]
+    fn apply_repair_moves_session_sidecars_with_body() {
+        let root = temp_root("sidecars");
+        let old_dir = root.join("old");
+        let new_dir = root.join("new");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::create_dir_all(&new_dir).unwrap();
+        let old_str = dir_str(&old_dir);
+        let new_str = dir_str(&new_dir);
+        let conn = create_db(&root);
+        conn.execute(
+            "INSERT INTO spaces VALUES ('s1','DemoApp',?1,'',-1)",
+            rusqlite::params![new_str],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, title, cwd, space_id, deleted_at) \
+             VALUES ('bad','旧会话',?1,'s1',NULL)",
+            rusqlite::params![old_str],
+        )
+        .unwrap();
+        drop(conn);
+
+        let old_body_dir = body_dir(&root, &old_str);
+        let new_body_dir = body_dir(&root, &new_str);
+        std::fs::create_dir_all(old_body_dir.join("bad").join("subagents")).unwrap();
+        std::fs::write(old_body_dir.join("bad.jsonl"), b"{}").unwrap();
+        std::fs::write(
+            old_body_dir
+                .join("bad")
+                .join("subagents")
+                .join("agent.jsonl"),
+            b"sub",
+        )
+        .unwrap();
+        std::fs::write(old_body_dir.join("bad.file-rollback.ndjson"), b"rb").unwrap();
+        std::fs::write(old_body_dir.join("bad.acp-session.json"), b"acp").unwrap();
+        // 其它会话（前缀相似或无关）的数据不得被带走。
+        std::fs::create_dir_all(old_body_dir.join("bad-other")).unwrap();
+        std::fs::write(old_body_dir.join("other.jsonl"), b"other").unwrap();
+
+        let result = apply_repair_in(&root, &store_root(&root), WbVariant::Cn, &[], None).unwrap();
+        assert_eq!(result.bodies_moved, 1);
+        assert_eq!(result.sidecars_moved, 3);
+        assert_eq!(result.sidecars_skipped, 0);
+        assert!(new_body_dir.join("bad.jsonl").is_file());
+        assert!(new_body_dir
+            .join("bad")
+            .join("subagents")
+            .join("agent.jsonl")
+            .is_file());
+        assert!(new_body_dir.join("bad.file-rollback.ndjson").is_file());
+        assert!(new_body_dir.join("bad.acp-session.json").is_file());
+        assert!(!old_body_dir.join("bad.jsonl").exists());
+        assert!(!old_body_dir.join("bad").exists());
+        assert!(!old_body_dir.join("bad.file-rollback.ndjson").exists());
+        assert!(
+            old_body_dir.join("bad-other").is_dir(),
+            "相似前缀的其它目录不得误移"
+        );
+        assert!(old_body_dir.join("other.jsonl").is_file());
+    }
+
+    #[test]
+    fn apply_repair_skips_existing_sidecar_and_records_note() {
+        let root = temp_root("sidecar-skip");
+        let old_dir = root.join("old");
+        let new_dir = root.join("new");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::create_dir_all(&new_dir).unwrap();
+        let old_str = dir_str(&old_dir);
+        let new_str = dir_str(&new_dir);
+        let conn = create_db(&root);
+        conn.execute(
+            "INSERT INTO spaces VALUES ('s1','DemoApp',?1,'',-1)",
+            rusqlite::params![new_str],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, title, cwd, space_id, deleted_at) \
+             VALUES ('bad','旧会话',?1,'s1',NULL)",
+            rusqlite::params![old_str],
+        )
+        .unwrap();
+        drop(conn);
+
+        let old_body_dir = body_dir(&root, &old_str);
+        let new_body_dir = body_dir(&root, &new_str);
+        std::fs::create_dir_all(old_body_dir.join("bad")).unwrap();
+        std::fs::write(old_body_dir.join("bad.jsonl"), b"{}").unwrap();
+        std::fs::write(old_body_dir.join("bad").join("old-sub.jsonl"), b"old").unwrap();
+        // 目标工作区已存在同名关联目录：跳过且不覆盖，记入恢复清单。
+        std::fs::create_dir_all(new_body_dir.join("bad")).unwrap();
+        std::fs::write(new_body_dir.join("bad").join("keep.txt"), b"keep").unwrap();
+
+        let result = apply_repair_in(&root, &store_root(&root), WbVariant::Cn, &[], None).unwrap();
+        assert_eq!(result.bodies_moved, 1);
+        assert_eq!(result.sidecars_moved, 0);
+        assert_eq!(result.sidecars_skipped, 1);
+        assert!(old_body_dir.join("bad").join("old-sub.jsonl").is_file());
+        assert_eq!(
+            std::fs::read(new_body_dir.join("bad").join("keep.txt")).unwrap(),
+            b"keep"
+        );
+        assert!(
+            result
+                .restore_notes
+                .iter()
+                .any(|note| note.contains("关联数据未迁移")),
+            "跳过的关联数据需记录在恢复清单中"
+        );
+    }
+
+    #[test]
     fn apply_repair_rolls_back_db_and_bodies_on_body_move_failure() {
         let root = temp_root("rollback");
         let old_dir = root.join("old");
@@ -2095,6 +2303,10 @@ mod tests {
         std::fs::create_dir_all(&old_body_dir).unwrap();
         std::fs::write(old_body_dir.join("a.jsonl"), b"body-a").unwrap();
         std::fs::write(old_body_dir.join("z.jsonl"), b"body-z").unwrap();
+        // 会话 a 还有关联数据：失败回滚时目录与附属文件也必须移回原位。
+        std::fs::create_dir_all(old_body_dir.join("a")).unwrap();
+        std::fs::write(old_body_dir.join("a").join("sub.jsonl"), b"sub-a").unwrap();
+        std::fs::write(old_body_dir.join("a.file-rollback.ndjson"), b"rb-a").unwrap();
 
         // 让第二个目标对应的正文目录位置被一个普通文件占用，rename/create 必然失败。
         let blocked_project_dir = body_dir(&root, &blocked_str);
@@ -2131,7 +2343,18 @@ mod tests {
             std::fs::read(old_body_dir.join("z.jsonl")).unwrap(),
             b"body-z"
         );
-        assert!(!body_dir(&root, &ok_str).join("a.jsonl").exists());
+        assert_eq!(
+            std::fs::read(old_body_dir.join("a").join("sub.jsonl")).unwrap(),
+            b"sub-a"
+        );
+        assert_eq!(
+            std::fs::read(old_body_dir.join("a.file-rollback.ndjson")).unwrap(),
+            b"rb-a"
+        );
+        let ok_body_dir = body_dir(&root, &ok_str);
+        assert!(!ok_body_dir.join("a.jsonl").exists());
+        assert!(!ok_body_dir.join("a").exists());
+        assert!(!ok_body_dir.join("a.file-rollback.ndjson").exists());
     }
 
     #[test]

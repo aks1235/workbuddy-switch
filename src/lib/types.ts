@@ -231,6 +231,10 @@ export interface SessionCwdRepairResult {
   bodiesMoved: number;
   /** 目标目录已存在同名正文而跳过的数量（cwd 已更新、正文未迁移，详见 restoreNotes）。 */
   bodiesSkipped: number;
+  /** 一并迁移的会话关联数据项数（子代理目录、rollback / acp 等附属文件）。 */
+  sidecarsMoved: number;
+  /** 因目标已存在同名项而跳过的关联数据项数（详见 restoreNotes）。 */
+  sidecarsSkipped: number;
   snapshotsUpdated: number;
   snapshotFilesUpdated: string[];
   restoreNotes: string[];

@@ -295,7 +295,9 @@ export function SessionCwdRepairDialog({
             <ul className="mt-2 space-y-1 text-muted-foreground">
               <li>
                 更新会话：{result.sessionsUpdated} 条 · 迁移正文：{result.bodiesMoved} 个
-                {(result.bodiesSkipped ?? 0) > 0 ? ` · 跳过正文：${result.bodiesSkipped} 个` : ""} · 更新快照：{result.snapshotsUpdated} 条
+                {(result.bodiesSkipped ?? 0) > 0 ? ` · 跳过正文：${result.bodiesSkipped} 个` : ""}
+                {(result.sidecarsMoved ?? 0) > 0 ? ` · 迁移关联数据：${result.sidecarsMoved} 项` : ""}
+                {(result.sidecarsSkipped ?? 0) > 0 ? ` · 跳过关联数据：${result.sidecarsSkipped} 项` : ""} · 更新快照：{result.snapshotsUpdated} 条
               </li>
               <li className="break-all">数据库备份：{result.dbBackup}</li>
               <li className={result.restartError ? "text-destructive" : ""}>
