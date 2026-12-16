@@ -112,6 +112,25 @@ fn is_workbuddy_image_name(name: &str, variant: WbVariant) -> bool {
         .any(|candidate| stem.eq_ignore_ascii_case(candidate))
 }
 
+/// 进程检测/关闭用的映像匹配：除主映像名外，新版 Windows 客户端（5.13.x 起）
+/// 实际运行的是版本目录下的 `<主名>-app.exe`（如 `WorkBuddy-app.exe`），
+/// 需一并命中，否则会误判「未运行」而跳过关闭与重启。
+///
+/// 仅用于进程行过滤；exe 路径解析与校验仍只认主映像名，避免把版本目录内的
+/// app 可执行文件当作启动入口。
+fn is_workbuddy_process_image_name(name: &str, variant: WbVariant) -> bool {
+    if is_workbuddy_image_name(name, variant) {
+        return true;
+    }
+    let stem = image_stem(image_name_from_path_str(name));
+    variant.windows_image_names().iter().any(|candidate| {
+        let suffix = "-app";
+        stem.len() == candidate.len() + suffix.len()
+            && stem[..candidate.len()].eq_ignore_ascii_case(candidate)
+            && stem[candidate.len()..].eq_ignore_ascii_case(suffix)
+    })
+}
+
 /// 本档位的 Windows 可执行文件名。
 fn windows_exe_names(variant: WbVariant) -> Vec<String> {
     variant
@@ -119,6 +138,16 @@ fn windows_exe_names(variant: WbVariant) -> Vec<String> {
         .iter()
         .map(|name| format!("{name}.exe"))
         .collect()
+}
+
+/// 进程枚举（tasklist 精确映像名）需要匹配的可执行文件名：主程序 + 版本化 `-app`。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn windows_process_exe_names(variant: WbVariant) -> Vec<String> {
+    let mut out = windows_exe_names(variant);
+    for name in variant.windows_image_names() {
+        out.push(format!("{name}-app.exe"));
+    }
+    out
 }
 
 pub(crate) fn is_crashpad_helper_name(name: &str) -> bool {
@@ -306,7 +335,8 @@ fn keep_windows_workbuddy_row(row: &WindowsProcessRow, variant: WbVariant) -> bo
     if is_crashpad_helper_name(&row.name) || is_crashpad_helper_name(file_name) {
         return false;
     }
-    is_workbuddy_image_name(&row.name, variant) || is_workbuddy_image_name(file_name, variant)
+    is_workbuddy_process_image_name(&row.name, variant)
+        || is_workbuddy_process_image_name(file_name, variant)
 }
 
 fn filter_windows_workbuddy_rows(
@@ -398,7 +428,7 @@ pub(crate) fn windows_tasklist_image_rows(image: &str) -> Vec<WindowsProcessRow>
 fn windows_workbuddy_process_rows(variant: WbVariant) -> Vec<WindowsProcessRow> {
     let self_pid = std::process::id();
     let mut rows = Vec::new();
-    for exe in windows_exe_names(variant) {
+    for exe in windows_process_exe_names(variant) {
         rows.extend(windows_tasklist_image_rows(&exe));
     }
     filter_windows_workbuddy_rows(&rows, variant)
@@ -1326,6 +1356,67 @@ mod tests {
             .collect();
         assert_eq!(ai, vec![1001]);
         assert_eq!(cn, vec![1002]);
+    }
+
+    /// 新版客户端实际运行版本目录下的 `<主名>-app.exe`，进程检测/关闭必须命中，
+    /// 同时保持档位互斥；exe 路径校验仍只认主映像名。
+    #[test]
+    fn versioned_app_processes_are_matched_without_cross_variant_leak() {
+        let stdout = "\
+2001|WorkBuddy-app|C:\\Users\\demo\\AppData\\Local\\Programs\\WorkBuddy\\versions\\5.13.1\\WorkBuddy-app.exe
+2002|WorkBuddy|C:\\Users\\demo\\AppData\\Local\\Programs\\WorkBuddy\\WorkBuddy.exe
+2003|WorkBuddyAI-app|C:\\Users\\demo\\AppData\\Local\\Programs\\WorkBuddyAI\\versions\\5.13.1\\WorkBuddyAI-app.exe
+2004|workbuddy-switch|C:\\apps\\workbuddy-switch.exe
+";
+        let rows = parse_windows_process_rows(stdout);
+        let cn: Vec<u32> = filter_windows_workbuddy_rows(&rows, WbVariant::Cn)
+            .iter()
+            .map(|r| r.pid)
+            .collect();
+        let ai: Vec<u32> = filter_windows_workbuddy_rows(&rows, WbVariant::Ai)
+            .iter()
+            .map(|r| r.pid)
+            .collect();
+        assert_eq!(cn, vec![2001, 2002]);
+        assert_eq!(ai, vec![2003]);
+
+        assert!(is_workbuddy_process_image_name(
+            "WorkBuddy-app.exe",
+            WbVariant::Cn
+        ));
+        assert!(is_workbuddy_process_image_name(
+            "workbuddy-app",
+            WbVariant::Cn
+        ));
+        assert!(!is_workbuddy_process_image_name(
+            "WorkBuddyAI-app.exe",
+            WbVariant::Cn
+        ));
+        assert!(!is_workbuddy_process_image_name(
+            "WorkBuddy-app2.exe",
+            WbVariant::Cn
+        ));
+        assert!(!is_workbuddy_process_image_name(
+            "MyWorkBuddy-app.exe",
+            WbVariant::Cn
+        ));
+        assert!(!is_workbuddy_exe_file_name(
+            Path::new(
+                r"C:\Users\demo\AppData\Local\Programs\WorkBuddy\versions\5.13.1\WorkBuddy-app.exe"
+            ),
+            WbVariant::Cn
+        ));
+        assert_eq!(
+            windows_process_exe_names(WbVariant::Cn),
+            vec!["WorkBuddy.exe".to_string(), "WorkBuddy-app.exe".to_string()]
+        );
+        assert_eq!(
+            windows_process_exe_names(WbVariant::Ai),
+            vec![
+                "WorkBuddyAI.exe".to_string(),
+                "WorkBuddyAI-app.exe".to_string()
+            ]
+        );
     }
 
     #[test]
