@@ -89,6 +89,9 @@ pub struct DetectReport {
 ///
 /// 覆盖项独立于自动检测生效：即使自动检测没有标记该会话（例如用户连 spaces 目录都没改，
 /// `cwd` 与空间目录同为旧路径），仍可据此把它重绑定到指定目录。
+///
+/// `new_cwd` 去除首尾空白后为空表示**显式跳过**：不修复该会话，且即使自动检测给出了建议
+/// 也不采纳（后端据此把它排除在自动检测基线之外）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CwdOverride {
@@ -955,6 +958,8 @@ fn apply_repair_in(
 
     // 自动检测结果作为基线；显式 overrides 优先，且**独立于检测结果生效**——
     // 这样即使用户连 spaces 都没改（自动检测认为一致），手动映射依然可以执行。
+    // 覆盖表中 `new_cwd` 为空的条目在显式阶段被跳过，同时因命中 `override_map`
+    // 而不再进入自动检测基线，即「显式跳过该会话」。
     let report = detect_issues_in(data_root, variant, uid)?;
     let override_map: BTreeMap<&str, &str> = overrides
         .iter()
@@ -1850,6 +1855,90 @@ mod tests {
             snapshot["items"][0]["space"]["name"].as_str(),
             Some(new_str.as_str())
         );
+    }
+
+    #[test]
+    fn empty_override_excludes_detected_session_from_repair() {
+        let root = temp_root("skip-explicit");
+        let new_dir = root.join("new");
+        std::fs::create_dir_all(&new_dir).unwrap();
+        let new_str = dir_str(&new_dir);
+        let conn = create_db(&root);
+        conn.execute(
+            "INSERT INTO spaces VALUES ('s1','DemoApp',?1,'',-1)",
+            rusqlite::params![new_str],
+        )
+        .unwrap();
+        for id in ["skip", "fix"] {
+            conn.execute(
+                "INSERT INTO sessions (id, title, cwd, space_id, deleted_at) \
+                 VALUES (?1, ?2, 'E:/old', 's1', NULL)",
+                rusqlite::params![id, format!("会话-{id}")],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        // 自动检测应同时命中两条（cwd 与空间目录不一致且目录不存在）。
+        let report = detect_issues_in(&root, WbVariant::Cn, None).unwrap();
+        assert_eq!(report.issues.len(), 2);
+
+        // 前端对「清空输入框」的行提交空目标：该会话被显式跳过，另一条仍按自动建议修复。
+        let overrides = vec![CwdOverride {
+            session_id: "skip".to_string(),
+            new_cwd: "  ".to_string(),
+        }];
+        let result =
+            apply_repair_in(&root, &store_root(&root), WbVariant::Cn, &overrides, None).unwrap();
+        assert_eq!(result.sessions_updated, 1);
+
+        let conn = Connection::open(root.join("workbuddy.db")).unwrap();
+        let skipped: String = conn
+            .query_row("SELECT cwd FROM sessions WHERE id='skip'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            skipped, "E:/old",
+            "空目标覆盖项应跳过该会话，不得采纳自动建议"
+        );
+        let fixed: String = conn
+            .query_row("SELECT cwd FROM sessions WHERE id='fix'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fixed, new_str);
+    }
+
+    #[test]
+    fn all_overrides_empty_reports_nothing_to_repair_without_backup() {
+        let root = temp_root("skip-all");
+        let new_dir = root.join("new");
+        std::fs::create_dir_all(&new_dir).unwrap();
+        let new_str = dir_str(&new_dir);
+        let conn = create_db(&root);
+        conn.execute(
+            "INSERT INTO spaces VALUES ('s1','DemoApp',?1,'',-1)",
+            rusqlite::params![new_str],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, title, cwd, space_id, deleted_at) \
+             VALUES ('s','旧会话','E:/old','s1',NULL)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let overrides = vec![CwdOverride {
+            session_id: "s".to_string(),
+            new_cwd: String::new(),
+        }];
+        let err = apply_repair_in(&root, &store_root(&root), WbVariant::Cn, &overrides, None)
+            .unwrap_err();
+        assert!(err.contains("没有需要修复的会话"), "err={err}");
+        let conn = Connection::open(root.join("workbuddy.db")).unwrap();
+        let cwd: String = conn
+            .query_row("SELECT cwd FROM sessions WHERE id='s'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cwd, "E:/old");
+        assert!(!store_root(&root).exists(), "全部跳过时不得产生备份");
     }
 
     #[test]

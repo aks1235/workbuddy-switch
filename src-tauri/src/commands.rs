@@ -660,8 +660,8 @@ pub async fn find_sessions_by_old_cwd(
 
 /// 会话工作目录修复：确认后执行（备份 → 事务更新 → 正文迁移 → 快照同步）。
 ///
-/// `overrides` 为用户在面板里手工指定的目标目录，覆盖自动检测结果；传入空数组表示
-/// 全部采纳自动检测。返回恢复清单，便于核对与回退。
+/// `overrides` 为面板逐条提交的目标目录：覆盖自动检测结果；`newCwd` 为空表示显式跳过
+/// 该会话（不采纳自动检测建议）。传入空数组表示全部采纳自动检测。返回恢复清单，便于核对与回退。
 #[tauri::command(rename_all = "camelCase")]
 pub async fn apply_session_cwd_repair(
     variant: Option<String>,

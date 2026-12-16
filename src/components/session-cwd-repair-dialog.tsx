@@ -225,13 +225,13 @@ export function SessionCwdRepairDialog({
   }
 
   function collectOverrides(): CwdOverride[] {
-    return rows
-      .map((row) => ({ sessionId: row.sessionId, newCwd: targetOf(row).trim() }))
-      .filter((o) => o.newCwd.length > 0);
+    // 逐行显式提交（含空目标）：空目标表示「跳过该会话」，后端据此把它排除在
+    // 自动检测基线之外；若只提交非空项，清空输入框的行会因不在覆盖表里而被自动修复。
+    return rows.map((row) => ({ sessionId: row.sessionId, newCwd: targetOf(row).trim() }));
   }
 
   function requestApply() {
-    if (collectOverrides().length === 0) {
+    if (fixableCount === 0) {
       toast.error("请至少为一条会话指定新目录");
       return;
     }
@@ -240,7 +240,7 @@ export function SessionCwdRepairDialog({
 
   async function runApply() {
     const overrides = collectOverrides();
-    if (overrides.length === 0) return;
+    if (fixableCount === 0) return;
     setApplying(true);
     setError(null);
     try {
@@ -361,17 +361,37 @@ export function SessionCwdRepairDialog({
                   <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                     <span className="break-all font-mono" title={row.oldCwd}>{shortPath(row.oldCwd)}</span>
                     <ArrowRight className="size-3.5 shrink-0" />
-                    <span className="break-all font-mono text-foreground" title={targetOf(row)}>{hasTarget ? shortPath(targetOf(row)) : "未指定"}</span>
+                    <span className="break-all font-mono text-foreground" title={targetOf(row)}>{hasTarget ? shortPath(targetOf(row)) : row.suggested ? "已跳过" : "未指定"}</span>
                   </div>
                   <div className="mt-2">
                     <DirectoryInput
                       value={row.sessionId in manual ? manual[row.sessionId] : ""}
                       onChange={(value) => setManual((prev) => ({ ...prev, [row.sessionId]: value }))}
-                      placeholder={row.suggested ? `留空则采用建议：${row.suggested}` : "输入新目录，如 D:/projects/demo-app"}
+                      placeholder={
+                        row.suggested
+                          ? `留空则跳过本次修复（建议：${row.suggested}）`
+                          : "输入新目录，留空则跳过"
+                      }
                       ariaLabel={`${row.title || row.sessionId} 的目标目录`}
                       available={available}
                       disabled={applying}
                     />
+                    {row.suggested && row.sessionId in manual && !manual[row.sessionId].trim() && (
+                      <button
+                        type="button"
+                        className="mt-1 text-xs text-primary underline-offset-2 hover:underline disabled:opacity-50"
+                        disabled={applying}
+                        onClick={() =>
+                          setManual((prev) => {
+                            const next = { ...prev };
+                            delete next[row.sessionId];
+                            return next;
+                          })
+                        }
+                      >
+                        恢复建议目录
+                      </button>
+                    )}
                   </div>
                 </div>
               );

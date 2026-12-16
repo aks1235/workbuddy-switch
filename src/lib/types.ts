@@ -214,7 +214,10 @@ export interface SessionCwdCandidate {
   suggestedSource: CwdSource | null;
 }
 
-/** 用户在面板里对某条会话手工指定的目标目录。 */
+/**
+ * 用户在面板里对某条会话指定的目标目录。
+ * `newCwd` 为空表示显式跳过：不修复该会话，即使自动检测给出了建议也不采纳。
+ */
 export interface CwdOverride {
   sessionId: string;
   newCwd: string;
