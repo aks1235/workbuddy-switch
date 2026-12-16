@@ -403,7 +403,7 @@ fn is_claw_workspace(cwd: &str) -> bool {
 /// `title` 为 WorkBuddy 侧栏同款展示名；`isPlayground` 对应侧栏「任务」，
 /// 其余按 `cwd` 最后一段归入「空间」。
 pub fn list_sessions_for_user(variant: WbVariant, uid: &str) -> Value {
-    list_sessions_for_user_at(&SessionPaths::for_variant(variant), uid)
+    list_sessions_for_user_at(&SessionPaths::for_variant(variant), uid, false)
 }
 
 /// 指定账号名下的会话列表（会话管理页的源账号视角）。
@@ -416,14 +416,17 @@ pub fn list_sessions_for_account(account: &Value) -> Value {
     if uid.is_empty() {
         return json!({ "sessions": [], "current": Value::Null, "variant": variant.as_str() });
     }
+    // 会话管理页专属：在同一数据库连接内为每条会话标注目录状态，
+    // 复用空间缓存与目录存在性缓存，避免第二次打开数据库或重复 is_dir。
+    let sessions = list_sessions_for_user_at(&SessionPaths::for_variant(variant), &uid, true);
     json!({
-        "sessions": list_sessions_for_user(variant, &uid),
+        "sessions": sessions,
         "current": uid,
         "variant": variant.as_str(),
     })
 }
 
-fn list_sessions_for_user_at(paths: &SessionPaths, uid: &str) -> Value {
+fn list_sessions_for_user_at(paths: &SessionPaths, uid: &str, with_cwd_status: bool) -> Value {
     let db = paths.workbuddy_db();
     if !db.is_file() {
         return json!([]);
@@ -436,25 +439,15 @@ fn list_sessions_for_user_at(paths: &SessionPaths, uid: &str) -> Value {
     }
     let has_custom = column_exists(&conn, "sessions", "custom_title");
     let has_playground = column_exists(&conn, "sessions", "is_playground");
-    let sql = match (has_custom, has_playground) {
-        (true, true) => {
-            "SELECT id, cwd, title, custom_title, updated_at, is_playground FROM sessions \
-             WHERE user_id = ?1 AND deleted_at IS NULL ORDER BY updated_at DESC"
-        }
-        (true, false) => {
-            "SELECT id, cwd, title, custom_title, updated_at, 0 FROM sessions \
-             WHERE user_id = ?1 AND deleted_at IS NULL ORDER BY updated_at DESC"
-        }
-        (false, true) => {
-            "SELECT id, cwd, title, NULL, updated_at, is_playground FROM sessions \
-             WHERE user_id = ?1 AND deleted_at IS NULL ORDER BY updated_at DESC"
-        }
-        (false, false) => {
-            "SELECT id, cwd, title, NULL, updated_at, 0 FROM sessions \
-             WHERE user_id = ?1 AND deleted_at IS NULL ORDER BY updated_at DESC"
-        }
-    };
-    let mut stmt = match conn.prepare(sql) {
+    let has_space_id = column_exists(&conn, "sessions", "space_id");
+    let custom_expr = if has_custom { "custom_title" } else { "NULL" };
+    let playground_expr = if has_playground { "is_playground" } else { "0" };
+    let space_expr = if has_space_id { "space_id" } else { "NULL" };
+    let sql = format!(
+        "SELECT id, cwd, title, {custom_expr}, updated_at, {playground_expr}, {space_expr} \
+         FROM sessions WHERE user_id = ?1 AND deleted_at IS NULL ORDER BY updated_at DESC"
+    );
+    let mut stmt = match conn.prepare(&sql) {
         Ok(s) => s,
         Err(_) => return json!([]),
     };
@@ -466,26 +459,52 @@ fn list_sessions_for_user_at(paths: &SessionPaths, uid: &str) -> Value {
             row.get::<_, Option<String>>(3)?,
             row.get::<_, Option<i64>>(4)?,
             row.get::<_, Option<i64>>(5)?,
+            row.get::<_, Option<String>>(6)?,
         ))
     });
+    let mut classifier = if with_cwd_status {
+        Some(crate::modules::session_cwd_repair::CwdClassifier::load(
+            &conn,
+        ))
+    } else {
+        None
+    };
 
     let mut sessions: Vec<Value> = Vec::new();
     if let Ok(iter) = rows {
         for r in iter.flatten() {
-            let (cid, cwd, title, custom_title, updated_at, is_playground) = r;
+            let (cid, cwd, title, custom_title, updated_at, is_playground, space_id) = r;
             let cid = cid.unwrap_or_default();
             let cwd = cwd.unwrap_or_default();
             if is_claw_workspace(&cwd) {
                 continue;
             }
-            sessions.push(json!({
+            let is_playground = is_playground.unwrap_or(0) != 0;
+            let cwd_status = classifier.as_mut().map(|classifier| {
+                classifier
+                    .status_for(&cwd, space_id.as_deref(), is_playground)
+                    .as_str()
+            });
+            // 复用同一次正文定位：既判断有无正文，也顺带取文件大小（纯 metadata，不解析内容）。
+            let jsonl = find_project_jsonl(paths, &cid);
+            let has_history = jsonl.is_some();
+            let content_size = jsonl
+                .and_then(|path| std::fs::metadata(path).ok())
+                .map(|meta| meta.len())
+                .unwrap_or(0);
+            let mut item = json!({
                 "id": cid,
                 "title": session_display_title(title, custom_title),
                 "cwd": cwd,
                 "updatedAt": updated_at.unwrap_or(0),
-                "hasHistory": find_project_jsonl(paths, &cid).is_some(),
-                "isPlayground": is_playground.unwrap_or(0) != 0,
-            }));
+                "hasHistory": has_history,
+                "contentSize": content_size,
+                "isPlayground": is_playground,
+            });
+            if let Some(status) = cwd_status {
+                item["cwdStatus"] = json!(status);
+            }
+            sessions.push(item);
         }
     }
     json!(sessions)
@@ -6115,13 +6134,13 @@ mod tests {
     #[test]
     fn list_sessions_marks_has_history() {
         let env = ready_env("list-sessions");
-        let sessions = list_sessions_for_user_at(&env.paths(), "uid-a");
+        let sessions = list_sessions_for_user_at(&env.paths(), "uid-a", false);
         assert_eq!(sessions.as_array().unwrap().len(), 1);
         assert_eq!(sessions[0]["id"], "sess-1");
         assert_eq!(sessions[0]["hasHistory"], true);
 
         std::fs::remove_file(env.body_path("sess-1")).unwrap();
-        let sessions = list_sessions_for_user_at(&env.paths(), "uid-a");
+        let sessions = list_sessions_for_user_at(&env.paths(), "uid-a", false);
         assert_eq!(sessions[0]["hasHistory"], false);
     }
 

@@ -10,6 +10,7 @@ lerna-debug.log*
 node_modules
 dist
 dist-ssr
+dist-verify
 public/companion/
 public/companion-demo/
 src-tauri/binaries/agent-studio-runtime-*

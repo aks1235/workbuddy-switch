@@ -131,6 +131,8 @@ pub fn router() -> Router {
         .route("/api/switch", post(api_switch))
         .route("/api/switch/progress", get(api_switch_progress))
         .route("/api/sessions", get(api_sessions))
+        // 会话工作目录修复仅由桌面宿主提供（需要直接读写本机 WorkBuddy 数据并关闭/重启客户端），
+        // HTTP 服务不注册相关路由，避免 webui / 远程会话误触发。
         .route("/api/sessions/account", get(api_account_sessions))
         .route("/api/sessions/copy", post(api_copy_sessions))
         .route("/api/sessions/copy-cross", post(api_copy_sessions_cross))
@@ -895,7 +897,8 @@ async fn api_sessions(RawQuery(query): RawQuery) -> Response {
 /// GET /api/sessions/account —— 指定账号名下的会话列表（会话管理页的源账号视角）。
 ///
 /// 与 `GET /api/sessions` 同形，但来源是显式账号（`accountId` query）：账号不存在
-/// 返回 400；账号缺 uid 时返回空列表 + `current: null`（与现有容错一致）。
+/// 返回 400。`client` 支持 workbuddy（默认）、vscodeExt 与 codebuddyIde，后两者
+/// 按账号 uid 从各自数据仓读取会话。
 async fn api_account_sessions(RawQuery(query): RawQuery) -> Response {
     let account_id = query_param(query.as_deref(), "accountId").unwrap_or_default();
     let client = query_param(query.as_deref(), "client").unwrap_or_else(|| "workbuddy".to_string());
@@ -919,10 +922,15 @@ async fn api_account_sessions(RawQuery(query): RawQuery) -> Response {
         session_groups::SessionClient::Workbuddy => {
             json_ok(session::list_sessions_for_account(&account))
         }
-        session_groups::SessionClient::CodebuddyIde => json_err(
-            "当前客户端暂不支持列出账号会话".to_string(),
-            StatusCode::BAD_REQUEST,
-        ),
+        session_groups::SessionClient::CodebuddyIde => {
+            let Some(uid) = account::get_str(&account, "uid")
+                .map(|uid| uid.trim().to_string())
+                .filter(|uid| !uid.is_empty())
+            else {
+                return json_err("账号缺少 uid".to_string(), StatusCode::BAD_REQUEST);
+            };
+            json_ok(codebuddy_ide_session::list_codebuddy_ide_sessions(&uid))
+        }
     }
 }
 

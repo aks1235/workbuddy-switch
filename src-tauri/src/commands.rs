@@ -11,8 +11,9 @@ use wb_switch_core::modules::{
     account, auth_file, checkin, codebuddy_cli, codebuddy_cn_ide, codebuddy_ide,
     codebuddy_ide_session, codebuddy_ide_session_sync, credit_usage, credits, error_log,
     export_import, jetbrains, limits, notifications, oauth, process, rate_limit_events,
-    rate_limit_hook, refresh, rotate, session, session_groups, switch, token_stats, travel, update,
-    variant::WbVariant, vscode_ext, vscode_session, vscode_session_sync,
+    rate_limit_hook, refresh, rotate, session, session_cwd_repair, session_groups, switch,
+    token_stats, travel, update, variant::WbVariant, vscode_ext, vscode_session,
+    vscode_session_sync,
 };
 
 /// 序列化为 camelCase，与前端 `types.ts` 的 `AppStatus` 字段对齐。
@@ -622,9 +623,89 @@ pub fn list_sessions(variant: Option<String>) -> Value {
     }
 }
 
+/// 会话工作目录修复：只读检测 `sessions.cwd` 与空间目录不一致的会话。
+///
+/// 独立面板入口，检测阶段不写任何文件；返回「旧 → 新」映射及来源置信度。
+#[tauri::command(rename_all = "camelCase")]
+pub async fn detect_session_cwd_issues(
+    variant: Option<String>,
+    uid: Option<String>,
+) -> Result<Value, String> {
+    let variant = WbVariant::parse(variant.as_deref());
+    // async + spawn_blocking：检测会扫描会话表并逐目录做磁盘存在性检查，避免阻塞 UI。
+    tauri::async_runtime::spawn_blocking(move || {
+        let report = session_cwd_repair::detect_issues_for_user(variant, uid.as_deref())?;
+        serde_json::to_value(report).map_err(|e| format!("序列化检测报告失败：{e}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 会话工作目录修复：自动检测无结果时，按用户给定的旧目录检索可重绑定的会话（只读）。
+#[tauri::command(rename_all = "camelCase")]
+pub async fn find_sessions_by_old_cwd(
+    variant: Option<String>,
+    old_cwd: String,
+    uid: Option<String>,
+) -> Result<Value, String> {
+    let variant = WbVariant::parse(variant.as_deref());
+    tauri::async_runtime::spawn_blocking(move || {
+        let candidates =
+            session_cwd_repair::find_by_old_cwd_for_user(variant, &old_cwd, uid.as_deref())?;
+        serde_json::to_value(candidates).map_err(|e| format!("序列化候选会话失败：{e}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 会话工作目录修复：确认后执行（备份 → 事务更新 → 正文迁移 → 快照同步）。
+///
+/// `overrides` 为用户在面板里手工指定的目标目录，覆盖自动检测结果；传入空数组表示
+/// 全部采纳自动检测。返回恢复清单，便于核对与回退。
+#[tauri::command(rename_all = "camelCase")]
+pub async fn apply_session_cwd_repair(
+    variant: Option<String>,
+    overrides: Option<Vec<session_cwd_repair::CwdOverride>>,
+    uid: Option<String>,
+) -> Result<Value, String> {
+    let variant = WbVariant::parse(variant.as_deref());
+    let overrides = overrides.unwrap_or_default();
+    // async + spawn_blocking：数据库备份、正文迁移与快照写入均为阻塞 IO。
+    tauri::async_runtime::spawn_blocking(move || {
+        let result =
+            session_cwd_repair::apply_repair_for_user(variant, &overrides, uid.as_deref())?;
+        serde_json::to_value(result).map_err(|e| format!("序列化修复结果失败：{e}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 会话工作目录修复（带守护）：确认后自动关闭 WorkBuddy → 修复 → 重新启动。
+/// 修复前客户端未运行时只修复、不重启；修复失败也会尽量把已关闭的客户端开回去。
+///
+/// async + spawn_blocking：关闭客户端最长等待 20 秒并执行数据库备份与大文件迁移，
+/// 同步命令会阻塞 UI 主线程、导致 loading 遮罩无法渲染（与 `switch_account` 约定一致）。
+#[tauri::command(rename_all = "camelCase")]
+pub async fn apply_session_cwd_repair_with_restart(
+    variant: Option<String>,
+    overrides: Option<Vec<session_cwd_repair::CwdOverride>>,
+    uid: Option<String>,
+) -> Result<Value, String> {
+    let variant = WbVariant::parse(variant.as_deref());
+    let overrides = overrides.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        let result =
+            session_cwd_repair::apply_repair_with_restart(variant, &overrides, uid.as_deref())?;
+        serde_json::to_value(result).map_err(|e| format!("序列化修复结果失败：{e}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// GET /api/sessions/account —— 指定账号名下的会话列表（会话管理页源账号视角）。
 ///
-/// `client` 缺省 workbuddy（读 WorkBuddy 数据库）；`vscodeExt` 改读插件数据仓。
+/// `client` 缺省 workbuddy（读 WorkBuddy 数据库）；`vscodeExt` 读插件数据仓，
+/// `codebuddyIde` 读 IDE 数据仓（两者均按账号 uid 分区）。
 #[tauri::command(rename_all = "camelCase")]
 pub fn list_account_sessions(account_id: String, client: Option<String>) -> Result<Value, String> {
     if account_id.trim().is_empty() {
@@ -643,7 +724,12 @@ pub fn list_account_sessions(account_id: String, client: Option<String>) -> Resu
             Ok(session::list_sessions_for_account(&account))
         }
         session_groups::SessionClient::CodebuddyIde => {
-            Err("当前客户端暂不支持列出账号会话".to_string())
+            // IDE 国内版 / 国际版共用同一棵会话树，按账号 uid 分区；与插件侧同形返回。
+            let uid = account::get_str(&account, "uid")
+                .map(|uid| uid.trim().to_string())
+                .filter(|uid| !uid.is_empty())
+                .ok_or("账号缺少 uid")?;
+            Ok(codebuddy_ide_session::list_codebuddy_ide_sessions(&uid))
         }
     }
 }

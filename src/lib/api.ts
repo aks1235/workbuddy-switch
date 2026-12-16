@@ -13,6 +13,11 @@ import type {
   CheckinConfig,
   CheckinLog,
   CheckinResult,
+  CwdOverride,
+  SessionCwdCandidate,
+  SessionCwdDetectReport,
+  SessionCwdRepairResult,
+  SessionCwdRepairWithRestartResult,
   CreditExpiry,
   CreditStatistics,
   DisplayField,
@@ -566,6 +571,72 @@ export function listSessions(variant?: WbVariant): Promise<{
   current: string | null;
 }> {
   return call("list_sessions", variantArgs(variant));
+}
+
+/** 会话工作目录修复仅桌面宿主提供：直接改写本机 WorkBuddy 数据并关闭/重启客户端。 */
+const CWD_REPAIR_DESKTOP_ONLY = "该功能仅桌面版可用：需要直接读写本机 WorkBuddy 客户端数据";
+
+function rejectIfNotDesktop<T>(): Promise<T> | null {
+  if (isDesktop()) return null;
+  return Promise.reject(new Error(CWD_REPAIR_DESKTOP_ONLY));
+}
+
+/** 会话工作目录修复：只读检测（不写任何文件）。传 uid 时只检测该账号的会话。 */
+export function detectSessionCwdIssues(
+  variant?: WbVariant,
+  uid?: string,
+): Promise<SessionCwdDetectReport> {
+  const blocked = rejectIfNotDesktop<SessionCwdDetectReport>();
+  if (blocked) return blocked;
+  return call("detect_session_cwd_issues", { ...variantArgs(variant), ...(uid ? { uid } : {}) });
+}
+
+/** 会话工作目录修复：按旧目录检索会话（自动检测无结果时用）。传 uid 时只检索该账号。 */
+export function findSessionsByOldCwd(
+  variant: WbVariant | undefined,
+  oldCwd: string,
+  uid?: string,
+): Promise<SessionCwdCandidate[]> {
+  const blocked = rejectIfNotDesktop<SessionCwdCandidate[]>();
+  if (blocked) return blocked;
+  return call("find_sessions_by_old_cwd", {
+    ...variantArgs(variant),
+    oldCwd,
+    ...(uid ? { uid } : {}),
+  });
+}
+
+/** 会话工作目录修复：确认后执行；overrides 为用户手工指定的目标目录。传 uid 时只修复该账号。 */
+export function applySessionCwdRepair(
+  variant: WbVariant | undefined,
+  overrides: CwdOverride[],
+  uid?: string,
+): Promise<SessionCwdRepairResult> {
+  const blocked = rejectIfNotDesktop<SessionCwdRepairResult>();
+  if (blocked) return blocked;
+  return call("apply_session_cwd_repair", {
+    ...(variant ? { variant } : {}),
+    overrides,
+    ...(uid ? { uid } : {}),
+  });
+}
+
+/**
+ * 会话工作目录修复（带守护）：确认后自动关闭 WorkBuddy → 修复 → 重新启动。
+ * 仅桌面宿主调用；修复前客户端未运行时只修复不重启。
+ */
+export function applySessionCwdRepairWithRestart(
+  variant: WbVariant | undefined,
+  overrides: CwdOverride[],
+  uid?: string,
+): Promise<SessionCwdRepairWithRestartResult> {
+  const blocked = rejectIfNotDesktop<SessionCwdRepairWithRestartResult>();
+  if (blocked) return blocked;
+  return call("apply_session_cwd_repair_with_restart", {
+    ...(variant ? { variant } : {}),
+    overrides,
+    ...(uid ? { uid } : {}),
+  });
 }
 
 /** 指定账号名下的会话列表（会话管理页的源账号视角）；账号不存在时后端返回明确错误。 */

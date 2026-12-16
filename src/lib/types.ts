@@ -102,14 +102,21 @@ export interface ImportResult {
   overwritten: number;
 }
 
+/** 会话工作目录状态（会话管理页筛选用）。 */
+export type SessionCwdStatus = "normal" | "missing" | "abnormal";
+
 export interface Session {
   id: string;
   title: string;
   cwd: string;
   updatedAt: number;
   hasHistory: boolean;
+  /** 会话正文 jsonl 的字节大小；0 表示无正文或取大小失败。 */
+  contentSize?: number;
   /** WorkBuddy playground（侧栏「任务」）；缺省视为空间会话。 */
   isPlayground?: boolean;
+  /** 仅账号会话接口（会话管理页）返回；缺省按 normal 处理。 */
+  cwdStatus?: SessionCwdStatus;
 }
 
 /** 临时备份的清理状态：cleaned 已回收；pending 已保留待下次维护重试；legacyRetained 旧操作无生命周期记录。 */
@@ -163,6 +170,75 @@ export interface SessionCopyReport {
   /** 临时备份残留（待清理/待恢复）；无异常时为空数组。 */
   temporaryFiles?: TemporaryFileInfo[];
   error?: string;
+}
+
+/** 会话工作目录不一致的来源（新目录凭什么这么定）。 */
+export type CwdSource = "userSpecified" | "spacePrimaryFolder" | "spaceFolder" | "recentWorkspace" | "unknown";
+
+/** 一条会话 cwd 与空间目录不一致的记录。 */
+export interface SessionCwdIssue {
+  sessionId: string;
+  title: string;
+  oldCwd: string;
+  /** 建议的新目录；null 表示无可靠来源，需用户指定。 */
+  newCwd: string | null;
+  source: CwdSource;
+  /** high / medium / low / none。 */
+  confidence: string;
+  spaceId: string | null;
+  spaceName: string | null;
+  /** 旧目录下是否找到会话正文 jsonl。 */
+  bodyFound: boolean;
+}
+
+/** cwd 修复检测结果。 */
+export interface SessionCwdDetectReport {
+  variant: string;
+  dbPath: string;
+  issueCount: number;
+  issues: SessionCwdIssue[];
+  /** 检测到的空间目录（用于用户指定时的下拉候选）。 */
+  knownFolders: string[];
+}
+
+/** 按旧目录检索到的会话（自动检测无结果时的手动映射候选）。 */
+export interface SessionCwdCandidate {
+  sessionId: string;
+  title: string;
+  oldCwd: string;
+  spaceName: string | null;
+  bodyFound: boolean;
+  /** 所属空间当前解析出的目标目录（仅目录真实存在时给出），用于面板预填。 */
+  suggestedCwd: string | null;
+  /** suggestedCwd 的来源；没有建议时为 null。 */
+  suggestedSource: CwdSource | null;
+}
+
+/** 用户在面板里对某条会话手工指定的目标目录。 */
+export interface CwdOverride {
+  sessionId: string;
+  newCwd: string;
+}
+
+/** cwd 修复执行结果。 */
+export interface SessionCwdRepairResult {
+  variant: string;
+  dbBackup: string;
+  sessionsUpdated: number;
+  bodiesMoved: number;
+  /** 目标目录已存在同名正文而跳过的数量（cwd 已更新、正文未迁移，详见 restoreNotes）。 */
+  bodiesSkipped: number;
+  snapshotsUpdated: number;
+  snapshotFilesUpdated: string[];
+  restoreNotes: string[];
+}
+
+/** 带客户端守护的修复结果：修复明细扁平展开，额外带关闭/重启状态。 */
+export interface SessionCwdRepairWithRestartResult extends SessionCwdRepairResult {
+  wasRunning: boolean;
+  closed: boolean;
+  restarted: boolean;
+  restartError: string | null;
 }
 
 /** 切换前对未完成会话写入的恢复结果。 */
