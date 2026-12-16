@@ -1662,12 +1662,12 @@ mod tests {
     #[test]
     fn parse_workbuddy_exe_cache_json_reads_exe() {
         let path = parse_workbuddy_exe_cache_json(
-            r#"{ "exe": "D:\\Users\\Zhou\\AppData\\Local\\Programs\\WorkBuddy\\WorkBuddy.exe" }"#,
+            r#"{ "exe": "D:\\Users\\demo\\AppData\\Local\\Programs\\WorkBuddy\\WorkBuddy.exe" }"#,
         )
         .expect("valid cache");
         assert_eq!(
             path.to_string_lossy(),
-            r"D:\Users\Zhou\AppData\Local\Programs\WorkBuddy\WorkBuddy.exe"
+            r"D:\Users\demo\AppData\Local\Programs\WorkBuddy\WorkBuddy.exe"
         );
     }
 
