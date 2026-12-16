@@ -15,7 +15,11 @@ use wb_switch_core::modules::{
     variant::WbVariant, vscode_ext, vscode_session, vscode_session_sync,
 };
 
+/// 序列化为 camelCase，与前端 `types.ts` 的 `AppStatus` 字段对齐。
+/// 缺失此属性时 `auth_file`/`app_path` 会以 snake_case 返回，前端读 `authFile`/`appPath`
+/// 得到 undefined，设置页因此显示「认证文件路径未获取」。
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AppStatus {
     running: bool,
     auth_file: String,
@@ -1465,4 +1469,43 @@ pub async fn list_notifications() -> Result<Value, String> {
 #[tauri::command]
 pub async fn clear_notifications() -> Result<(), String> {
     notifications::clear()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 回归测试：前端 AppStatus 类型用 camelCase 读取（authFile/appPath）。
+    /// 后端序列化必须与之对齐，否则设置页会显示「认证文件路径未获取」。
+    #[test]
+    fn app_status_serializes_to_camel_case() {
+        let status = AppStatus {
+            running: false,
+            auth_file: "/tmp/workbuddy-desktop.info".into(),
+            current: None,
+            app_path: "/tmp/WorkBuddy".into(),
+            version: "0.1.63".into(),
+            variant: "cn".into(),
+        };
+        let value = serde_json::to_value(&status).expect("serialize AppStatus");
+        let obj = value.as_object().expect("AppStatus is an object");
+        let keys: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
+
+        assert!(
+            obj.contains_key("authFile"),
+            "auth_file 必须以 authFile 序列化给前端；实际字段: {keys:?}；完整 JSON: {value}"
+        );
+        assert!(
+            obj.contains_key("appPath"),
+            "app_path 必须以 appPath 序列化给前端；实际字段: {keys:?}；完整 JSON: {value}"
+        );
+        assert!(
+            !obj.contains_key("auth_file"),
+            "不应再输出 snake_case auth_file"
+        );
+        assert!(
+            !obj.contains_key("app_path"),
+            "不应再输出 snake_case app_path"
+        );
+    }
 }
