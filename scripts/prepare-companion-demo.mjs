@@ -45,10 +45,12 @@ if (mode !== 'copy') {
   const built = await fs.readFile(marker, 'utf8').catch(() => '');
   if (force || built.trim() !== version.revision) {
     console.log(`Building Agent Companion demo assets at ${version.revision}`);
+    // Windows 的 npm 是 .cmd，Node 20+ 禁止直接 spawn（EINVAL/ENOENT），必须经 shell 解析。
+    const shell = process.platform === 'win32';
     // The archived source carries its own lockfile. `--base=./` overrides the
     // upstream Pages subpath so the frame works under any hosting prefix.
-    execFileSync('npm', ['ci'], { cwd: companion, stdio: 'inherit' });
-    execFileSync('npm', ['run', 'build:demo', '--', '--base=./'], { cwd: companion, stdio: 'inherit' });
+    execFileSync('npm', ['ci'], { cwd: companion, stdio: 'inherit', shell });
+    execFileSync('npm', ['run', 'build:demo', '--', '--base=./'], { cwd: companion, stdio: 'inherit', shell });
     await fs.writeFile(marker, `${version.revision}\n`);
   } else {
     console.log(`Agent Companion demo assets already built at ${version.revision}`);
