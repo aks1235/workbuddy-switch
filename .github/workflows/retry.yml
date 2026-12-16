@@ -1,0 +1,317 @@
+name: 'retry'
+run-name: 'retry: 未分配 Runner 失败任务的重跑与记录清理'
+
+# 夜间自动重跑「因 GitHub 未分配到 runner 而被取消」的发布 job。
+#
+# GitHub Actions 的 schedule cron 一律按 UTC 计算，本项目用户为北京时间（UTC+8）。
+# 14:00-23:59 UTC = 北京时间 22:00 - 次日 07:59，每 30 分钟检查一次。
+#
+# 判断「没分配到 runner」的判据：conclusion 为 failure/cancelled、runner_id = 0、
+# 且没有任何 step 的 started_at 被写入。真实构建失败（已分配 runner 且 step 跑过）
+# 不会被自动重跑，避免把编译错误无限重跑。
+on:
+  schedule:
+    - cron: '0,30 14-23 * * *'
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: '要检查的 build run ID；留空则自动查找最近一次 tag 触发的 run'
+        required: false
+        type: string
+      retention_days:
+        description: '清理本 workflow 多少天前的运行记录；默认 1 天，填 0 表示不清理'
+        required: false
+        type: string
+        default: '1'
+
+# 重跑 job 需要 actions: write。若仓库把 Workflow permissions 锁为只读，
+# 需到 Settings → Actions → General → Workflow permissions 改成 Read and write。
+permissions:
+  actions: write
+  contents: read
+
+# 同一时刻只允许一个检查实例；不取消正在执行的实例。
+concurrency:
+  group: retry-release
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    name: Rerun jobs that never got a runner
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check and rerun
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_RUN_ID: ${{ inputs.run_id }}
+          MAX_ATTEMPTS: '10'
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.request
+
+          TOKEN = os.environ.get('GH_TOKEN', '')
+          REPO = os.environ.get('GH_REPO', '')
+          RUN_ID = (os.environ.get('INPUT_RUN_ID') or '').strip()
+          MAX_ATTEMPTS = int(os.environ.get('MAX_ATTEMPTS') or '10')
+          API = 'https://api.github.com'
+          SUMMARY = os.environ.get('GITHUB_STEP_SUMMARY')
+
+          def log(msg):
+              print(msg, flush=True)
+
+          def note(msg):
+              if SUMMARY:
+                  with open(SUMMARY, 'a', encoding='utf-8') as fh:
+                      fh.write(msg + '\n')
+
+          def api(method, path, body=None):
+              url = API + path
+              data = json.dumps(body).encode('utf-8') if body is not None else None
+              req = urllib.request.Request(url, data=data, method=method)
+              req.add_header('Authorization', 'Bearer ' + TOKEN)
+              req.add_header('Accept', 'application/vnd.github+json')
+              req.add_header('X-GitHub-Api-Version', '2022-11-28')
+              req.add_header('User-Agent', 'retry-release-workflow')
+              if data is not None:
+                  req.add_header('Content-Type', 'application/json')
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      raw = resp.read()
+                      return (json.loads(raw) if raw else {}), resp.status
+              except urllib.error.HTTPError as exc:
+                  detail = exc.read().decode('utf-8', 'replace')
+                  log('API error: %s %s -> HTTP %s: %s' % (method, path, exc.code, detail))
+                  if exc.code == 403:
+                      note('\n### 权限不足\n\n`GITHUB_TOKEN` 缺少 `actions: write`。请在仓库 **Settings → Actions → General → Workflow permissions** 勾选 **Read and write permissions**。')
+                  raise
+
+          note('## 发布 job 重跑检查\n')
+          log('repo=%s input_run_id=%r max_attempts=%d' % (REPO, RUN_ID, MAX_ATTEMPTS))
+
+          # 1. 定位目标 run
+          if RUN_ID:
+              run, _ = api('GET', '/repos/%s/actions/runs/%s' % (REPO, RUN_ID))
+          else:
+              runs, _ = api('GET', '/repos/%s/actions/workflows/build.yml/runs?per_page=30' % REPO)
+              candidates = []
+              for r in runs.get('workflow_runs', []):
+                  branch = r.get('head_branch') or ''
+                  if r.get('event') == 'push' and branch.startswith('v') and branch[1:2].isdigit():
+                      candidates.append(r)
+              if not candidates:
+                  msg = '未找到 tag 触发的 build run，无需操作。'
+                  log(msg)
+                  note(msg)
+                  sys.exit(0)
+              run = candidates[0]
+
+          rid = run['id']
+          attempt = run.get('run_attempt') or 1
+          log('run=%s attempt=%s status=%s conclusion=%s url=%s'
+              % (rid, attempt, run.get('status'), run.get('conclusion'), run.get('html_url')))
+          note('- run: [%s](%s)（第 %s 次尝试）\n- status: `%s` / `%s`\n'
+               % (rid, run.get('html_url'), attempt, run.get('status'), run.get('conclusion')))
+
+          job_data, _ = api('GET', '/repos/%s/actions/runs/%s/jobs?per_page=100' % (REPO, rid))
+          jobs = job_data.get('jobs', [])
+          by_name = dict((j['name'], j) for j in jobs)
+
+          note('\n### 各 job 状态\n')
+          for j in jobs:
+              note('- `%s`: `%s` (runner_id=%s)' % (j['name'], j.get('conclusion'), j.get('runner_id')))
+              log('job %s = %s runner_id=%s' % (j['name'], j.get('conclusion'), j.get('runner_id')))
+
+          # 2. run 仍在运行则不干预，避免与进行中的构建/发布冲突
+          active = [j['name'] for j in jobs if j.get('status') in ('queued', 'in_progress')]
+          if active:
+              msg = '\nrun 仍有 job 处于 queued/in_progress（%s），本轮不操作。' % ', '.join(active)
+              log(msg)
+              note(msg)
+              sys.exit(0)
+
+          # 3. 发布已成功则结束
+          release = by_name.get('Publish release assets')
+          if release and release.get('conclusion') == 'success':
+              msg = '\n`Publish release assets` 已成功，发布完成，无需操作。'
+              log(msg)
+              note(msg)
+              sys.exit(0)
+
+          build_jobs = [j for j in jobs
+                        if j['name'] not in ('Select platforms', 'Publish release assets')]
+
+          def is_unassigned(j):
+              if j.get('conclusion') not in ('failure', 'cancelled'):
+                  return False
+              ever_started = any(s.get('started_at') for s in (j.get('steps') or []))
+              return (j.get('runner_id') or 0) == 0 and not ever_started
+
+          unassigned = [j for j in build_jobs if is_unassigned(j)]
+          real_failed = [j for j in build_jobs
+                         if j.get('conclusion') == 'failure' and not is_unassigned(j)]
+
+          if attempt >= MAX_ATTEMPTS:
+              msg = ('\n已尝试 %d 次，达到上限 MAX_ATTEMPTS=%d，停止自动重跑，'
+                     '请人工检查容量或调整 runner 配置。') % (attempt, MAX_ATTEMPTS)
+              log(msg)
+              note(msg)
+              sys.exit(0)
+
+          # 4a. 有「未分配到 runner」的 job：在无真实失败时用 run 级重跑，
+          #     可连带重跑因依赖而被跳过的 release job。
+          if unassigned:
+              names = ', '.join(j['name'] for j in unassigned)
+              log('unassigned jobs: %s; real_failed: %s'
+                  % (names, ', '.join(j['name'] for j in real_failed)))
+              if not real_failed:
+                  note('\n### 检测到 %d 个未分配到 runner 的 job\n\n%s\n\n'
+                       '触发 rerun-failed-jobs（连带重跑被跳过的发布 job）。'
+                       % (len(unassigned), names))
+                  _, status = api('POST', '/repos/%s/actions/runs/%s/rerun-failed-jobs' % (REPO, rid))
+                  log('rerun-failed-jobs HTTP %s' % status)
+                  note('\n重跑请求已提交（HTTP %s）。' % status)
+              else:
+                  # 存在真实构建失败时只逐个重跑资源问题 job，避免无限重跑编译错误。
+                  note('\n### 检测到 %d 个未分配到 runner 的 job\n\n%s\n\n'
+                       '同时存在真实构建失败（%s），改为逐个重跑资源问题 job。'
+                       % (len(unassigned), names, ', '.join(j['name'] for j in real_failed)))
+                  for j in unassigned:
+                      _, status = api('POST', '/repos/%s/actions/jobs/%s/rerun' % (REPO, j['id']))
+                      log('rerun job %s HTTP %s' % (j['name'], status))
+                  note('\n已逐个提交重跑请求。')
+              sys.exit(0)
+
+          # 4b. build 全部成功但 release 被跳过/失败：单独重跑 release
+          all_build_ok = bool(build_jobs) and all(j.get('conclusion') == 'success' for j in build_jobs)
+          if all_build_ok and release and release.get('conclusion') in ('skipped', 'cancelled', 'failure'):
+              msg = '\n所有构建 job 已成功，但发布 job 为 `%s`，单独重跑发布 job。' % release.get('conclusion')
+              log(msg)
+              note(msg)
+              _, status = api('POST', '/repos/%s/actions/jobs/%s/rerun' % (REPO, release['id']))
+              log('rerun release HTTP %s' % status)
+              note('\n重跑请求已提交（HTTP %s）。' % status)
+              sys.exit(0)
+
+          msg = '\n未发现因「未分配到 runner」而失败的 job，不触发重跑。'
+          log(msg)
+          note(msg)
+          PY
+
+      # 清理本 workflow 自身的历史运行记录，避免每 30 分钟一次的定时检查无限累积。
+      # 使用 GITHUB_TOKEN 的 actions: write 权限删除；始终跳过当前 run，
+      # 避免删除正在执行的自己。continue-on-error 确保清理失败不影响重跑检查。
+      - name: Cleanup old runs
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_RETENTION_DAYS: ${{ inputs.retention_days }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+          WORKFLOW_FILE: retry.yml
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.request
+          from datetime import datetime, timedelta, timezone
+
+          TOKEN = os.environ.get('GH_TOKEN', '')
+          REPO = os.environ.get('GH_REPO', '')
+          DAYS_RAW = (os.environ.get('INPUT_RETENTION_DAYS') or '1').strip()
+          CURRENT = (os.environ.get('CURRENT_RUN_ID') or '').strip()
+          WF = (os.environ.get('WORKFLOW_FILE') or 'retry.yml').strip()
+          SUMMARY = os.environ.get('GITHUB_STEP_SUMMARY')
+          API = 'https://api.github.com'
+
+          def log(msg):
+              print(msg, flush=True)
+
+          def note(msg):
+              if SUMMARY:
+                  with open(SUMMARY, 'a', encoding='utf-8') as fh:
+                      fh.write(msg + '\n')
+
+          def api(method, path):
+              req = urllib.request.Request(API + path, method=method)
+              req.add_header('Authorization', 'Bearer ' + TOKEN)
+              req.add_header('Accept', 'application/vnd.github+json')
+              req.add_header('X-GitHub-Api-Version', '2022-11-28')
+              req.add_header('User-Agent', 'retry-cleanup')
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      raw = resp.read()
+                      return (json.loads(raw) if raw else {}), resp.status
+              except urllib.error.HTTPError as exc:
+                  detail = exc.read().decode('utf-8', 'replace')
+                  log('API error: %s %s -> HTTP %s: %s' % (method, path, exc.code, detail))
+                  if exc.code == 403:
+                      note('\n### 清理失败：权限不足\n\n`GITHUB_TOKEN` 缺少 `actions: write`，请在仓库 **Settings → Actions → General → Workflow permissions** 勾选 **Read and write permissions**。')
+                  raise
+
+          note('\n## 运行记录清理\n')
+          try:
+              DAYS = int(DAYS_RAW or '1')
+          except ValueError:
+              DAYS = 1
+          log('retention_days=%d workflow=%s current_run=%s' % (DAYS, WF, CURRENT))
+          if DAYS <= 0:
+              log('retention_days<=0, skip cleanup')
+              note('- retention_days=%d，跳过清理。' % DAYS)
+              sys.exit(0)
+
+          # 列出本 workflow 的全部运行记录（含分页，最多 10 页 = 1000 条）。
+          runs = []
+          for page in range(1, 11):
+              data, _ = api('GET', '/repos/%s/actions/workflows/%s/runs?per_page=100&page=%d'
+                            % (REPO, WF, page))
+              batch = data.get('workflow_runs', [])
+              runs.extend(batch)
+              if len(batch) < 100:
+                  break
+
+          cutoff = datetime.now(timezone.utc) - timedelta(days=DAYS)
+          old = []
+          for r in runs:
+              rid = str(r.get('id'))
+              if rid == CURRENT:
+                  continue
+              if r.get('status') in ('queued', 'in_progress'):
+                  continue
+              created = r.get('created_at')
+              if not created:
+                  continue
+              try:
+                  dt = datetime.fromisoformat(created.replace('Z', '+00:00'))
+              except ValueError:
+                  continue
+              if dt < cutoff:
+                  old.append((rid, created))
+
+          log('total_runs=%d old_runs=%d cutoff=%s' % (len(runs), len(old), cutoff.isoformat()))
+          deleted = 0
+          failed = []
+          for rid, created in old:
+              try:
+                  _, status = api('DELETE', '/repos/%s/actions/runs/%s' % (REPO, rid))
+                  log('deleted run %s created=%s HTTP %s' % (rid, created, status))
+                  deleted += 1
+              except Exception as exc:
+                  log('delete run %s failed: %s' % (rid, exc))
+                  failed.append(rid)
+
+          note('- 扫描 %d 条记录，其中 %d 条早于 %s。'
+               % (len(runs), len(old), cutoff.strftime('%Y-%m-%d %H:%M UTC')))
+          note('- 已删除 %d 条，失败 %d 条。' % (deleted, len(failed)))
+          if failed:
+              note('- 失败的记录 ID：%s' % ', '.join(failed[:10]))
+          PY
