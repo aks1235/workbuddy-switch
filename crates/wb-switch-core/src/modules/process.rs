@@ -254,6 +254,8 @@ pub(crate) struct WindowsProcessRow {
     pub(crate) pid: u32,
     pub(crate) name: String,
     pub(crate) exe_path: Option<PathBuf>,
+    /// 父进程 PID。Toolhelp 快照可提供；tasklist / PowerShell 来源未知时为 None。
+    pub(crate) parent_pid: Option<u32>,
 }
 
 fn parse_simple_csv_line(line: &str) -> Vec<String> {
@@ -291,6 +293,7 @@ pub(crate) fn parse_tasklist_csv(stdout: &str) -> Vec<WindowsProcessRow> {
                 pid,
                 name,
                 exe_path: None,
+                parent_pid: None,
             })
         })
         .collect()
@@ -317,6 +320,7 @@ pub(crate) fn parse_windows_process_rows(stdout: &str) -> Vec<WindowsProcessRow>
                 pid,
                 name,
                 exe_path,
+                parent_pid: None,
             })
         })
         .collect()
@@ -354,6 +358,34 @@ fn filter_windows_workbuddy_rows(
         out.push(row.clone());
     }
     out
+}
+
+/// 从 (pid, 父 pid) 列表中挑出进程树根：父进程不在集合内（或父未知）者。
+///
+/// 关闭时只对根进程发一次优雅关闭（`taskkill /PID /T`），子进程随进程树退出，
+/// 不再为每个 PID 各起一个 taskkill。父 PID 缺失（回退来源）时全部视为根。
+pub(crate) fn root_process_pids(rows: &[(u32, Option<u32>)]) -> Vec<u32> {
+    let known: std::collections::HashSet<u32> = rows.iter().map(|(pid, _)| *pid).collect();
+    rows.iter()
+        .filter(|(_, parent)| match parent {
+            Some(p) => !known.contains(p),
+            None => true,
+        })
+        .map(|(pid, _)| *pid)
+        .collect()
+}
+
+/// 从一次进程快照的全量 PID 中筛出仍存活的目标 PID（保持目标顺序）。
+pub(crate) fn filter_alive_pids(snapshot_pids: &[u32], targets: &[u32]) -> Vec<u32> {
+    if targets.is_empty() || snapshot_pids.is_empty() {
+        return Vec::new();
+    }
+    let alive: std::collections::HashSet<u32> = snapshot_pids.iter().copied().collect();
+    targets
+        .iter()
+        .copied()
+        .filter(|pid| alive.contains(pid))
+        .collect()
 }
 
 fn parse_windows_registry_path_lines(stdout: &str, variant: WbVariant) -> Vec<PathBuf> {
@@ -423,29 +455,112 @@ pub(crate) fn windows_tasklist_image_rows(image: &str) -> Vec<WindowsProcessRow>
     parse_tasklist_csv(&String::from_utf8_lossy(&out.stdout))
 }
 
+/// Windows 进程快照（Toolhelp32）：一次内核查询拿到全部进程的 PID、父 PID 与映像名。
+/// 不 spawn 子进程，毫秒级返回；进程检测与关闭等待都基于它，避免每轮轮询
+/// 逐个 PID 启动 `tasklist`（实测 6 个 PID 一轮约 2.2 秒）。
+#[cfg(target_os = "windows")]
+fn windows_process_snapshot_rows() -> Option<Vec<WindowsProcessRow>> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.ok()?;
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    if unsafe { Process32FirstW(snapshot, &mut entry) }.is_err() {
+        let _ = unsafe { CloseHandle(snapshot) };
+        return None;
+    }
+    let mut rows = Vec::new();
+    loop {
+        let len = entry
+            .szExeFile
+            .iter()
+            .position(|c| *c == 0)
+            .unwrap_or(entry.szExeFile.len());
+        rows.push(WindowsProcessRow {
+            pid: entry.th32ProcessID,
+            name: String::from_utf16_lossy(&entry.szExeFile[..len]),
+            exe_path: None,
+            parent_pid: Some(entry.th32ParentProcessID),
+        });
+        if unsafe { Process32NextW(snapshot, &mut entry) }.is_err() {
+            break;
+        }
+    }
+    let _ = unsafe { CloseHandle(snapshot) };
+    Some(rows)
+}
+
+/// 强制结束单个进程（TerminateProcess）；无权限或进程已退出返回 false，由调用方回退 taskkill。
+#[cfg(target_os = "windows")]
+fn terminate_windows_pid(pid: u32) -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+
+    let Ok(handle) = (unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) }) else {
+        return false;
+    };
+    let ok = unsafe { TerminateProcess(handle, 1) }.is_ok();
+    let _ = unsafe { CloseHandle(handle) };
+    ok
+}
+
 /// 精确映像名收集本档位 WorkBuddy PID，排除本工具、自身 PID 与 crashpad。
+/// 优先 Toolhelp 快照；快照失败回退 tasklist（此时无父 PID，关闭时退化为全部发优雅关闭）。
 #[cfg(target_os = "windows")]
 fn windows_workbuddy_process_rows(variant: WbVariant) -> Vec<WindowsProcessRow> {
     let self_pid = std::process::id();
-    let mut rows = Vec::new();
-    for exe in windows_process_exe_names(variant) {
-        rows.extend(windows_tasklist_image_rows(&exe));
-    }
+    let rows = match windows_process_snapshot_rows() {
+        Some(rows) => rows,
+        None => {
+            let mut fallback = Vec::new();
+            for exe in windows_process_exe_names(variant) {
+                fallback.extend(windows_tasklist_image_rows(&exe));
+            }
+            fallback
+        }
+    };
     filter_windows_workbuddy_rows(&rows, variant)
         .into_iter()
         .filter(|r| r.pid != self_pid)
         .collect()
 }
 
+/// 查询给定 PID 中仍存活者：一次快照比对；快照不可用时退化为一次全量 tasklist。
+/// 两种查询都失败时按全部存活处理（保守等待，不提前进入强杀）。
 #[cfg(target_os = "windows")]
-fn is_windows_pid_running(pid: u32) -> bool {
-    let filter = format!("PID eq {pid}");
-    match run_cmd_timeout("tasklist", &["/FI", &filter, "/FO", "CSV", "/NH"], 5) {
-        Some(out) => parse_tasklist_csv(&String::from_utf8_lossy(&out.stdout))
-            .iter()
-            .any(|r| r.pid == pid),
-        None => true,
+fn alive_windows_pids(pids: &[u32]) -> Vec<u32> {
+    if pids.is_empty() {
+        return Vec::new();
     }
+    if let Some(rows) = windows_process_snapshot_rows() {
+        let snapshot: Vec<u32> = rows.iter().map(|r| r.pid).collect();
+        return filter_alive_pids(&snapshot, pids);
+    }
+    match run_cmd_timeout("tasklist", &["/FO", "CSV", "/NH"], 5) {
+        Some(out) => {
+            let snapshot: Vec<u32> = parse_tasklist_csv(&String::from_utf8_lossy(&out.stdout))
+                .iter()
+                .map(|r| r.pid)
+                .collect();
+            filter_alive_pids(&snapshot, pids)
+        }
+        None => pids.to_vec(),
+    }
+}
+
+/// Windows 优雅关闭宽限：WorkBuddy 是托盘常驻的 Electron 应用，普通 WM_CLOSE
+/// （`taskkill` 不带 `/F`）默认只把窗口收起到托盘、进程并不会退出，长宽限只会
+/// 让每次切换都白等满额时间。保留 1 秒给确实响应退出的场景，超时立即强杀。
+const WINDOWS_GRACEFUL_CLOSE_BUDGET: Duration = Duration::from_millis(1000);
+
+fn windows_graceful_budget(timeout: Duration) -> Duration {
+    WINDOWS_GRACEFUL_CLOSE_BUDGET.min(timeout)
 }
 
 #[cfg(target_os = "windows")]
@@ -455,15 +570,12 @@ pub(crate) fn wait_windows_pids_gone(pids: &[u32], timeout: Duration) -> Vec<u32
     }
     let deadline = Instant::now() + timeout;
     loop {
-        let alive: Vec<u32> = pids
-            .iter()
-            .copied()
-            .filter(|pid| is_windows_pid_running(*pid))
-            .collect();
+        let alive = alive_windows_pids(pids);
         if alive.is_empty() || Instant::now() >= deadline {
             return alive;
         }
-        std::thread::sleep(Duration::from_millis(500));
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(Duration::from_millis(100).min(remaining));
     }
 }
 
@@ -1135,17 +1247,25 @@ pub fn wait_process_gone(variant: WbVariant, timeout_secs: f64) -> bool {
 }
 
 /// 关闭 WorkBuddy：优雅退出 → 超时后强杀 → 确认进程消失。对照 `close_workbuddy`。
-pub fn close_workbuddy(variant: WbVariant, timeout_secs: i64) -> Result<(), String> {
+///
+/// progress 可选：等待退出 / 进入强杀阶段时推送进度，避免遮罩长时间停在旧文案。
+pub fn close_workbuddy(
+    variant: WbVariant,
+    timeout_secs: i64,
+    progress: Option<&dyn Fn(&str)>,
+) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        close_workbuddy_windows(variant, timeout_secs)
+        close_workbuddy_windows(variant, timeout_secs, progress)
     }
     #[cfg(target_os = "macos")]
     {
+        let _ = progress;
         close_workbuddy_macos(variant, timeout_secs)
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
+        let _ = progress;
         if !is_workbuddy_running(variant) {
             return Ok(());
         }
@@ -1162,28 +1282,49 @@ pub fn close_workbuddy(variant: WbVariant, timeout_secs: i64) -> Result<(), Stri
     }
 }
 
-/// 先对目标 PID `taskkill /PID /T`（无 /F），超时再 `/F`；按 PID 等待，不按名称子串。
+/// 先对主进程（进程树根）`taskkill /PID /T`（无 /F）优雅关闭，1 秒宽限内未退出则
+/// 逐个强制结束（TerminateProcess，失败回退 `taskkill /F`）；按 PID 等待，不按名称子串。
 #[cfg(target_os = "windows")]
-fn close_workbuddy_windows(variant: WbVariant, timeout_secs: i64) -> Result<(), String> {
+fn close_workbuddy_windows(
+    variant: WbVariant,
+    timeout_secs: i64,
+    progress: Option<&dyn Fn(&str)>,
+) -> Result<(), String> {
+    let say = |message: &str| {
+        if let Some(p) = progress {
+            p(message);
+        }
+    };
     let rows = windows_workbuddy_process_rows(variant);
     if rows.is_empty() {
         return Ok(());
     }
     let pids: Vec<u32> = rows.iter().map(|r| r.pid).collect();
-    for pid in &pids {
+    let tree: Vec<(u32, Option<u32>)> = rows.iter().map(|r| (r.pid, r.parent_pid)).collect();
+    let roots = root_process_pids(&tree);
+    // 只对根进程发一次优雅关闭：子进程随 `/T` 一起退出，避免为每个 PID 各起一个 taskkill。
+    for pid in &roots {
         let pid_s = pid.to_string();
         let _ = run_cmd_timeout("taskkill", &["/PID", &pid_s, "/T"], 10);
     }
+    say("正在等待 WorkBuddy 退出…");
 
     let started = Instant::now();
     let timeout = Duration::from_secs(timeout_secs.max(1) as u64);
-    let graceful_budget = Duration::from_secs(8).min(timeout);
+    let graceful_budget = windows_graceful_budget(timeout);
     let remaining = wait_windows_pids_gone(&pids, graceful_budget);
     if remaining.is_empty() {
         return Ok(());
     }
 
+    say("正在强制结束残留的 WorkBuddy 进程…");
+    let mut fallback: Vec<u32> = Vec::new();
     for pid in &remaining {
+        if !terminate_windows_pid(*pid) {
+            fallback.push(*pid);
+        }
+    }
+    for pid in &fallback {
         let pid_s = pid.to_string();
         let _ = run_cmd_timeout("taskkill", &["/PID", &pid_s, "/T", "/F"], 10);
     }
@@ -1194,7 +1335,11 @@ fn close_workbuddy_windows(variant: WbVariant, timeout_secs: i64) -> Result<(), 
     if leftover.is_empty() {
         return Ok(());
     }
-    Err("WorkBuddy 进程无法关闭，请手动结束 WorkBuddy/CodeBuddy 进程".to_string())
+    let pids_text: Vec<String> = leftover.iter().map(|p| p.to_string()).collect();
+    Err(format!(
+        "WorkBuddy 进程无法关闭（残留 PID: {}），请手动结束 WorkBuddy/CodeBuddy 进程",
+        pids_text.join(", ")
+    ))
 }
 
 /// 启动 WorkBuddy。失败返回可读错误。对照 `launch_workbuddy`。
@@ -1417,6 +1562,71 @@ mod tests {
                 "WorkBuddyAI-app.exe".to_string()
             ]
         );
+    }
+
+    /// 关闭时只对进程树根发优雅关闭：子进程随 `/T` 退出，不再逐个 taskkill。
+    #[test]
+    fn root_process_pids_keeps_only_tree_roots() {
+        let tree = vec![
+            (100, Some(1)),
+            (101, Some(100)),
+            (102, Some(100)),
+            (200, Some(1)),
+            (201, Some(200)),
+        ];
+        assert_eq!(root_process_pids(&tree), vec![100, 200]);
+        // 父 PID 缺失（tasklist 回退）时全部视为根，保持逐个尝试的保守行为。
+        assert_eq!(root_process_pids(&[(7, None), (8, None)]), vec![7, 8]);
+        assert!(root_process_pids(&[]).is_empty());
+    }
+
+    /// 托盘常驻的 WorkBuddy 不会响应普通关闭立即退出，优雅宽限必须封顶且不超出总超时。
+    #[test]
+    fn windows_graceful_budget_is_short_and_bounded_by_timeout() {
+        assert_eq!(
+            windows_graceful_budget(Duration::from_secs(20)),
+            Duration::from_millis(1000)
+        );
+        assert_eq!(
+            windows_graceful_budget(Duration::from_millis(500)),
+            Duration::from_millis(500)
+        );
+    }
+
+    /// 批量存活检查：一次快照全量 PID 与目标集合求交，保持目标顺序。
+    #[test]
+    fn filter_alive_pids_batches_snapshot_against_targets() {
+        let snapshot = [10, 20, 30];
+        assert_eq!(filter_alive_pids(&snapshot, &[30, 99, 10]), vec![30, 10]);
+        assert!(filter_alive_pids(&snapshot, &[77]).is_empty());
+        assert!(filter_alive_pids(&[], &[10]).is_empty());
+        assert!(filter_alive_pids(&snapshot, &[]).is_empty());
+    }
+
+    /// Toolhelp 快照应包含当前测试进程（带映像名与父 PID）。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_snapshot_lists_current_process_with_parent() {
+        let rows = windows_process_snapshot_rows().expect("Toolhelp 进程快照不应失败");
+        let me = rows
+            .iter()
+            .find(|r| r.pid == std::process::id())
+            .expect("快照应包含当前进程");
+        assert!(
+            me.name.to_ascii_lowercase().ends_with(".exe"),
+            "name={}",
+            me.name
+        );
+        assert!(me.parent_pid.is_some(), "快照应给出父 PID");
+        assert!(rows.iter().any(|r| r.pid != std::process::id()));
+    }
+
+    /// 实际存活检查：当前进程命中，不存在的 PID 不命中。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn alive_windows_pids_detects_current_and_missing_process() {
+        let me = std::process::id();
+        assert_eq!(alive_windows_pids(&[me, u32::MAX]), vec![me]);
     }
 
     #[test]

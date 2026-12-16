@@ -166,7 +166,7 @@ pub fn switch_account(
     let mut recovery_report: Option<Value> = None;
     if restart {
         progress("正在关闭 WorkBuddy…");
-        close_workbuddy(variant, 20)?;
+        close_workbuddy(variant, 20, Some(&progress))?;
         // 关进程后先恢复未完成的会话写入：恢复成功或复制侧可安全延后重试的失败
         // 不阻断切换；同步仍未完成、拿不到锁或中间产物异常则暂停启动（design §4 / §5）。
         let recovery = match session::recover_pending_session_operations(variant) {

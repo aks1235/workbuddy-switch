@@ -1145,7 +1145,7 @@ pub fn apply_repair_with_restart(
     let was_running = process::is_workbuddy_running(variant);
     let mut closed = false;
     if was_running {
-        process::close_workbuddy(variant, 20)?;
+        process::close_workbuddy(variant, 20, None)?;
         closed = true;
     }
 
