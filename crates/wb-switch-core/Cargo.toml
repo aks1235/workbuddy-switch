@@ -17,6 +17,8 @@ rusqlite = { version = "0.32", features = ["bundled", "backup"] }
 # 会话关联的内容版本（归一化行摘要 / 全文摘要）。不能改用 DefaultHasher：跨进程
 # 与跨版本都不稳定，无法作为持久化内容身份。
 sha2 = "0.10"
+# 目录名比较：macOS 文件名可能以 NFD 存储，数据库 cwd 常为 NFC，按 NFC 归一化后再比较。
+unicode-normalization = "0.1"
 
 # CodeBuddy CN IDE Safe Storage (state.vscdb secret inject)
 # 平台分支不同：Windows 走 DPAPI + AES-256-GCM（aes-gcm），

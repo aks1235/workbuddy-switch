@@ -13,12 +13,20 @@
 //! 新目录来源优先级（高到低）：调用方显式指定 > `space.primary_folder_path` >
 //! `space_folders.path` > 最近打开的 `workspaces.path`。用户若已在界面修好空间目录，
 //! 第一条自动命中，无需手工输入。
+//!
+//! 一致性判定按「空间目录集合」：`primary_folder_path`、`create_folder_path` 与
+//! `space_folders` 中的全部路径（显式目录全空时用空间名匹配的最近 workspace 兜底）。
+//! 会话 `cwd` 命中集合中任一目录即视为一致，兼容一个空间包含多个文件夹的情况；
+//! 只有 `cwd` 不在集合内、且集合中至少有一个磁盘上存在的目录时，才判为「目录不匹配」
+//! 并自动建议其中优先级最高的可用目录。空间目录全部失效（陈旧配置）时不产生不匹配告警，
+//! 避免会话本身可用却被反复提示修复。
 
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use unicode_normalization::UnicodeNormalization;
 
 use crate::modules::config::{now_ms, store_dir};
 use crate::modules::process;
@@ -188,32 +196,157 @@ fn looks_like_windows_path(path: &str) -> bool {
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
+/// 目录名（或路径）是否等价：先按需做 Unicode NFC 归一化，再按大小写语义比较。
+///
+/// macOS 的 APFS 可能把文件名存为 NFD（如 `e` + 组合重音），而数据库中的
+/// `cwd` 与界面输入常为 NFC（预组合字符）；两者语义上是同一路径，需视为相等。
+fn dir_name_matches(
+    name: &str,
+    slug: &str,
+    case_insensitive: bool,
+    unicode_insensitive: bool,
+) -> bool {
+    if name == slug {
+        return true;
+    }
+    if case_insensitive && name.eq_ignore_ascii_case(slug) {
+        return true;
+    }
+    if !unicode_insensitive {
+        return false;
+    }
+    let name_nfc: String = name.nfc().collect();
+    let slug_nfc: String = slug.nfc().collect();
+    if name_nfc == slug_nfc {
+        return true;
+    }
+    case_insensitive && name_nfc.eq_ignore_ascii_case(&slug_nfc)
+}
+
 /// 两个路径是否指向同一目录。
 /// Windows / macOS 默认大小写不敏感；Linux 等大小写敏感文件系统按原样比较。
+/// macOS 额外按 Unicode NFC 归一化比较，兼容 APFS 上的 NFD 文件名。
 /// 盘符路径（如跨平台库里的 Windows 路径）无论宿主都按大小写不敏感比较。
 fn same_dir(a: &str, b: &str) -> bool {
     let (a, b) = (normalize_path(a), normalize_path(b));
-    if cfg!(any(windows, target_os = "macos"))
+    let case_insensitive = cfg!(any(windows, target_os = "macos"))
         || looks_like_windows_path(&a)
-        || looks_like_windows_path(&b)
-    {
-        a.eq_ignore_ascii_case(&b)
+        || looks_like_windows_path(&b);
+    if case_insensitive {
+        dir_name_matches(&a, &b, true, cfg!(target_os = "macos"))
     } else {
         a == b
     }
 }
 
-/// 把 cwd 编码为 `projects/` 下的工作区目录名：盘符小写、分隔符 `-`。
-/// 注意：磁盘上可能存在历史大小写变体，定位时一律大小写不敏感扫描（见 `find_body_dir`）。
+/// 把 cwd 编码为 `projects/` 下的工作区目录名，与 WorkBuddy 客户端的
+/// `compressWorkspacePathName` 保持一致：
+/// - `/`、`\`、`:` 全部替换为 `-`；
+/// - 去掉开头与结尾的 `-`，连续 `-` 合并为一个；
+/// - 保留大小写、空格与 Unicode；
+/// - UTF-8 超过 255 字节时，截取完整码点边界上的 180 字节前缀，追加 `-` 与
+///   32 位 DJB2-XOR 的 base36 后缀。
 fn workspace_slug(cwd: &str) -> String {
-    let normalized = normalize_path(cwd);
-    // 盘符冒号不进入目录名：`D:/projects/A` -> `d-projects-A`。
-    let without_colon = if normalized.as_bytes().get(1) == Some(&b':') {
-        format!("{}{}", &normalized[0..1], &normalized[2..])
-    } else {
-        normalized
-    };
-    without_colon.replace('/', "-")
+    let mut base = String::with_capacity(cwd.len());
+    for ch in cwd.chars() {
+        if matches!(ch, '/' | '\\' | ':' | '-') {
+            if base.is_empty() || base.ends_with('-') {
+                continue;
+            }
+            base.push('-');
+        } else {
+            base.push(ch);
+        }
+    }
+    while base.ends_with('-') {
+        base.pop();
+    }
+    if base.len() <= 255 {
+        return base;
+    }
+    let prefix = truncate_to_char_byte_limit(&base, 180);
+    format!("{prefix}-{}", djb2_base36(&base))
+}
+
+/// 按码点边界截断到不超过 `limit` 字节。
+fn truncate_to_char_byte_limit(text: &str, limit: usize) -> &str {
+    if text.len() <= limit {
+        return text;
+    }
+    let mut end = 0;
+    for (index, ch) in text.char_indices() {
+        let next = index + ch.len_utf8();
+        if next > limit {
+            break;
+        }
+        end = next;
+    }
+    &text[..end]
+}
+
+/// 32 位 DJB2-XOR 的 base36 表示（与 WorkBuddy 长路径后缀算法一致）。
+fn djb2_base36(text: &str) -> String {
+    let mut hash: i32 = 5381;
+    for byte in text.as_bytes() {
+        hash = hash.wrapping_mul(33) ^ i32::from(*byte);
+    }
+    let mut value = hash as u32;
+    if value == 0 {
+        return "0".to_string();
+    }
+    const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut buf = Vec::new();
+    while value > 0 {
+        buf.push(DIGITS[(value % 36) as usize]);
+        value /= 36;
+    }
+    buf.reverse();
+    String::from_utf8(buf).unwrap_or_default()
+}
+
+/// 与 Node `fs.realpathSync` 对齐的规范路径：解析符号链接，去掉 Windows
+/// canonicalize 追加的 `\\?\` / `\\?\UNC\` 前缀。
+fn canonicalize_plain(path: &str) -> Option<String> {
+    let canonical = std::fs::canonicalize(path).ok()?;
+    let text = canonical.to_string_lossy().into_owned();
+    if cfg!(windows) {
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return Some(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return Some(rest.to_string());
+        }
+    }
+    Some(text)
+}
+
+/// 与 WorkBuddy `resolveWorkspaceProjectKeyCandidates` 一致的候选目录名：
+/// 优先 `realpath` 规范化后的路径，另保留原始字符串作为 legacy 候选。
+fn workspace_slug_candidates(cwd: &str) -> Vec<String> {
+    let raw = cwd.trim();
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if let Some(canonical) = canonicalize_plain(raw) {
+        let slug = workspace_slug(&canonical);
+        if !slug.is_empty() {
+            out.push(slug);
+        }
+    }
+    let raw_slug = workspace_slug(raw);
+    if !raw_slug.is_empty() && !out.contains(&raw_slug) {
+        out.push(raw_slug);
+    }
+    out
+}
+
+/// 某个路径对应的首选工作区目录名（存在时取 realpath 结果）。
+fn canonical_workspace_slug(cwd: &str) -> String {
+    workspace_slug_candidates(cwd)
+        .into_iter()
+        .next()
+        .unwrap_or_default()
 }
 
 /// 给连接设置 5 秒 busy_timeout：残留进程短暂持锁时等待而非立即报错。
@@ -293,30 +426,48 @@ fn load_recent_workspaces(conn: &Connection) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// 判定某空间的目标目录及来源。优先级：primary_folder > space_folder > 最近 workspace。
-fn target_for_space<'a>(
+/// 向候选列表追加一个非空且尚未出现的路径（按平台大小写语义去重）。
+fn push_space_candidate<'a>(out: &mut Vec<(&'a str, CwdSource)>, path: &'a str, source: CwdSource) {
+    if path.trim().is_empty() || out.iter().any(|(existing, _)| same_dir(existing, path)) {
+        return;
+    }
+    out.push((path, source));
+}
+
+/// 收集一个空间的全部候选目录（按优先级排序、去重）：
+/// `primary_folder` > `create_folder` > 全部 `space_folders`；仅当这些显式目录全为空时，
+/// 才用空间名匹配最近打开的 `workspaces` 兜底。
+fn space_target_candidates<'a>(
     space: &'a SpaceInfo,
     space_folders: &'a BTreeMap<String, Vec<String>>,
     recent: &'a [String],
-) -> Option<(&'a str, CwdSource)> {
-    if let Some(p) = space.primary_folder.as_deref() {
-        if !p.trim().is_empty() {
-            return Some((p, CwdSource::SpacePrimaryFolder));
+) -> Vec<(&'a str, CwdSource)> {
+    let mut out: Vec<(&'a str, CwdSource)> = Vec::new();
+    let has_explicit = [
+        space.primary_folder.as_deref(),
+        space.create_folder.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|p| !p.trim().is_empty())
+        || space_folders
+            .get(&space.id)
+            .is_some_and(|paths| paths.iter().any(|p| !p.trim().is_empty()));
+    if has_explicit {
+        if let Some(p) = space.primary_folder.as_deref() {
+            push_space_candidate(&mut out, p, CwdSource::SpacePrimaryFolder);
         }
-    }
-    if let Some(p) = space.create_folder.as_deref() {
-        if !p.trim().is_empty() {
+        if let Some(p) = space.create_folder.as_deref() {
             // create_folder_path 在 WorkBuddy 里也常是实际工作区目录（如某空间的主目录），
-            // 但它的语义弱于 primary；仅当 primary 为空时兜底。
-            return Some((p, CwdSource::SpacePrimaryFolder));
+            // 但它的语义弱于 primary；仅当 primary 为空时作为首选建议。
+            push_space_candidate(&mut out, p, CwdSource::SpacePrimaryFolder);
         }
-    }
-    if let Some(paths) = space_folders.get(&space.id) {
-        for p in paths {
-            if !p.trim().is_empty() {
-                return Some((p.as_str(), CwdSource::SpaceFolder));
+        if let Some(paths) = space_folders.get(&space.id) {
+            for p in paths {
+                push_space_candidate(&mut out, p.as_str(), CwdSource::SpaceFolder);
             }
         }
+        return out;
     }
     // 最近 workspace 兜底：仅当空间名与路径末段一致时采纳，避免张冠李戴。
     let leaf = space.name.trim();
@@ -325,24 +476,115 @@ fn target_for_space<'a>(
             let normalized = normalize_path(p);
             let p_leaf = normalized.rsplit('/').next().unwrap_or("");
             if p_leaf.eq_ignore_ascii_case(leaf) {
-                return Some((p.as_str(), CwdSource::RecentWorkspace));
+                push_space_candidate(&mut out, p.as_str(), CwdSource::RecentWorkspace);
             }
         }
     }
-    None
+    out
 }
 
-/// 在 `projects/` 下大小写不敏感地定位某 cwd 对应的工作区目录。
+/// 某空间的首选目标目录及来源（用于「建议目标」展示），按候选集合的优先级取第一个。
+#[cfg(test)]
+fn target_for_space<'a>(
+    space: &'a SpaceInfo,
+    space_folders: &'a BTreeMap<String, Vec<String>>,
+    recent: &'a [String],
+) -> Option<(&'a str, CwdSource)> {
+    space_target_candidates(space, space_folders, recent)
+        .into_iter()
+        .next()
+}
+
+/// 会话 `cwd` 与空间目录集合的一致性检查结果。
+struct SpaceDirMatch {
+    /// `cwd` 是否命中空间任一候选目录（集合内命中即视为一致）。
+    matched: bool,
+    /// 候选目录中磁盘上确实存在的目录（按优先级排序）；仅在未命中时填充。
+    existing: Vec<(String, CwdSource)>,
+}
+
+impl SpaceDirMatch {
+    /// 是否应判为「目录不匹配」：`cwd` 不在空间目录集合内，且空间至少有一个存在的可用目录。
+    /// 空间目录全部失效（配置陈旧）或不匹配信息缺失时不告警。
+    fn is_mismatch(&self) -> bool {
+        !self.matched && !self.existing.is_empty()
+    }
+
+    /// 自动建议的新目录：集合中优先级最高的可用目录。
+    fn suggested(&self) -> Option<(&str, CwdSource)> {
+        self.existing
+            .first()
+            .map(|(path, source)| (path.as_str(), *source))
+    }
+}
+
+/// 按空间目录集合判定 `cwd` 是否一致。`dir_exists` 由调用方注入（分类器可传缓存版本）。
+fn check_space_dirs(
+    cwd: &str,
+    candidates: &[(&str, CwdSource)],
+    mut dir_exists: impl FnMut(&str) -> bool,
+) -> SpaceDirMatch {
+    let matched = candidates.iter().any(|(path, _)| same_dir(cwd, path));
+    let existing = if matched {
+        Vec::new()
+    } else {
+        candidates
+            .iter()
+            .filter(|(path, _)| dir_exists(path.trim()))
+            .map(|(path, source)| ((*path).to_string(), *source))
+            .collect()
+    };
+    SpaceDirMatch { matched, existing }
+}
+
+/// 在 `projects/` 下定位某 cwd 对应的工作区目录。
+///
+/// 依次按 WorkBuddy 的候选目录名（realpath 规范路径、原始路径）精确匹配；
+/// 精确匹配不到时，Windows / macOS 按大小写不敏感回退，macOS 同时按 Unicode
+/// NFC 归一化回退（APFS 的 NFD 文件名与数据库中的 NFC 路径等价）。
 fn find_body_dir(projects: &Path, cwd: &str) -> Option<PathBuf> {
-    let slug = workspace_slug(cwd);
+    let slugs = workspace_slug_candidates(cwd);
+    find_dir_by_slugs(
+        projects,
+        &slugs,
+        cfg!(any(windows, target_os = "macos")),
+        cfg!(target_os = "macos"),
+    )
+}
+
+/// 按候选目录名在 `projects/` 下查找目录；精确匹配优先，再按给定语义回退。
+fn find_dir_by_slugs(
+    projects: &Path,
+    slugs: &[String],
+    case_insensitive: bool,
+    unicode_insensitive: bool,
+) -> Option<PathBuf> {
+    if slugs.is_empty() {
+        return None;
+    }
     let entries = std::fs::read_dir(projects).ok()?;
+    let mut dirs: Vec<(String, PathBuf)> = Vec::new();
     for entry in entries.flatten() {
         if !entry.path().is_dir() {
             continue;
         }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.eq_ignore_ascii_case(&slug) {
-            return Some(entry.path());
+        dirs.push((
+            entry.file_name().to_string_lossy().into_owned(),
+            entry.path(),
+        ));
+    }
+    for slug in slugs {
+        if let Some((_, path)) = dirs.iter().find(|(name, _)| name == slug) {
+            return Some(path.clone());
+        }
+    }
+    if case_insensitive || unicode_insensitive {
+        for slug in slugs {
+            if let Some((_, path)) = dirs.iter().find(|(name, _)| {
+                dir_name_matches(name, slug, case_insensitive, unicode_insensitive)
+            }) {
+                return Some(path.clone());
+            }
         }
     }
     None
@@ -353,7 +595,8 @@ fn find_body_dir(projects: &Path, cwd: &str) -> Option<PathBuf> {
 /// 口径与 [`status_for`]（会话管理页目录失效筛选）一致：以下三类都算失效——
 /// 1. 缺目录：`cwd` 为空，尚未绑定目录；
 /// 2. 目录失效：`cwd` 指向的目录在磁盘上已不存在（含空间目录与 cwd 同为旧路径的情况）；
-/// 3. 目录不匹配：空间目录与 cwd 不一致（用户已在界面改好空间目录，会话没跟上）。
+/// 3. 目录不匹配：`cwd` 不在空间目录集合内，且集合中存在磁盘上可用的目录
+///    （用户已在界面改好空间目录或空间包含多个文件夹，会话没跟上/用了集合外目录）。
 ///
 /// 任务会话（playground）无目录语义，一律跳过。
 /// 返回 `(new_cwd, source, confidence, space)`：`new_cwd` 为 `None` 时表示没有可靠的自动来源，
@@ -376,31 +619,30 @@ fn issue_for_session<'a>(
     }
     // 没有 space_id 或空间已删除时没有可靠的自动来源：保持 Unknown。
     // 不能用「最近打开的 workspace」兜底——那会把无空间归属的历史会话误判为需要迁移。
-    let (space, target, source) = space_id
-        .and_then(|sid| spaces_by_id.get(sid).copied())
-        .and_then(|s| target_for_space(s, space_folders, recent).map(|(p, src)| (Some(s), p, src)))
-        .unwrap_or((None, "", CwdSource::Unknown));
+    let space = space_id.and_then(|sid| spaces_by_id.get(sid).copied());
+    let candidates = space
+        .map(|s| space_target_candidates(s, space_folders, recent))
+        .unwrap_or_default();
 
     let cwd_trim = cwd.trim();
     let no_cwd = cwd_trim.is_empty();
     let dir_missing = !no_cwd && !Path::new(cwd_trim).is_dir();
-    let mismatch = !target.is_empty() && !same_dir(cwd_trim, target);
+    let check = check_space_dirs(cwd_trim, &candidates, |p| Path::new(p).is_dir());
+    let mismatch = check.is_mismatch();
     if !no_cwd && !dir_missing && !mismatch {
-        return None; // 目录存在且与空间目录一致 → 正常
+        return None; // 目录存在且 cwd 命中空间目录集合（或空间无可用目录可比较） → 正常
     }
 
-    // 只有空间目标目录在磁盘上真实存在、且与 cwd 不同时，才自动采用它作为新目录。
-    // 缺目录/目录失效时 target 常与 cwd 同为那条失效旧路径，本身并不存在，
+    // 只有集合中存在磁盘上真实的目录、且与 cwd 不同时，才自动采用优先级最高的可用目录。
+    // 缺目录/目录失效时若无可用候选（典型是空间目标与 cwd 同为失效旧路径），
     // 不能当新目标用——一律置 None 让用户手工指定。
-    let auto_target = mismatch && Path::new(target.trim()).is_dir();
-    let (new_cwd, source, confidence) = if auto_target {
-        (
+    let (new_cwd, source, confidence) = match check.suggested().filter(|_| mismatch) {
+        Some((target, source)) => (
             Some(target.to_string()),
             source,
             target_source_confidence(source, space.is_some()),
-        )
-    } else {
-        (None, CwdSource::Unknown, "none")
+        ),
+        None => (None, CwdSource::Unknown, "none"),
     };
     Some((new_cwd, source, confidence, space))
 }
@@ -546,9 +788,9 @@ fn detect_issues_in(
 }
 
 /// 单条会话的目录状态（会话管理页筛选用）：
-/// - `normal`：目录存在且与空间目录一致；任务会话无目录，也归此类。
+/// - `normal`：目录存在且命中空间目录集合（或空间无可用目录，不做不匹配判定）；任务会话无目录，也归此类。
 /// - `missing`：`sessions.cwd` 为空（尚未绑定目录）。
-/// - `abnormal`：cwd 与空间目录不一致，或 cwd 指向的目录在磁盘上已不存在。
+/// - `abnormal`：`cwd` 不在空间目录集合内且空间存在可用目录，或 `cwd` 指向的目录在磁盘上已不存在。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CwdStatus {
@@ -599,12 +841,23 @@ impl CwdClassifier {
         if trimmed.is_empty() {
             return CwdStatus::Missing;
         }
-        let inconsistent = space_id
+        // 空间目录集合可能是多路径，先收集为 owned 列表，再复用带缓存的存在性判断。
+        let candidates: Vec<(String, CwdSource)> = space_id
             .and_then(|sid| self.spaces.iter().find(|s| s.id == sid))
-            .and_then(|s| target_for_space(s, &self.space_folders, &self.recent))
-            .is_some_and(|(target, _)| !same_dir(trimmed, target));
+            .map(|space| {
+                space_target_candidates(space, &self.space_folders, &self.recent)
+                    .into_iter()
+                    .map(|(path, source)| (path.to_string(), source))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let candidate_refs: Vec<(&str, CwdSource)> = candidates
+            .iter()
+            .map(|(path, source)| (path.as_str(), *source))
+            .collect();
+        let check = check_space_dirs(trimmed, &candidate_refs, |path| self.dir_exists(path));
         let dir_missing = !self.dir_exists(trimmed);
-        if inconsistent || dir_missing {
+        if check.is_mismatch() || dir_missing {
             CwdStatus::Abnormal
         } else {
             CwdStatus::Normal
@@ -679,7 +932,7 @@ pub fn classify_cwd_status(
     Ok(out)
 }
 
-/// 逐条目录判定（纯函数，便于测试）：空间目录按 detect 的优先级求值。
+/// 逐条目录判定（纯函数，便于测试）：与检测共用同一套空间目录集合规则。
 #[cfg(test)]
 fn status_for(
     cwd: &str,
@@ -692,16 +945,18 @@ fn status_for(
     if is_playground {
         return CwdStatus::Normal;
     }
-    if cwd.trim().is_empty() {
+    let trimmed = cwd.trim();
+    if trimmed.is_empty() {
         return CwdStatus::Missing;
     }
-    // 有空间归属且空间目录与 cwd 不一致 → 异常；无空间归属不做一致性判定。
-    let inconsistent = space_id
+    // 有空间归属且 cwd 不在空间目录集合内、集合存在可用目录 → 异常；无空间归属不做一致性判定。
+    let candidates = space_id
         .and_then(|sid| spaces_by_id.get(sid).copied())
-        .and_then(|s| target_for_space(s, space_folders, recent))
-        .is_some_and(|(target, _)| !same_dir(cwd, target));
-    let dir_missing = !Path::new(cwd.trim()).is_dir();
-    if inconsistent || dir_missing {
+        .map(|s| space_target_candidates(s, space_folders, recent))
+        .unwrap_or_default();
+    let check = check_space_dirs(trimmed, &candidates, |path| Path::new(path).is_dir());
+    let dir_missing = !Path::new(trimmed).is_dir();
+    if check.is_mismatch() || dir_missing {
         CwdStatus::Abnormal
     } else {
         CwdStatus::Normal
@@ -796,10 +1051,11 @@ fn find_by_old_cwd_in(
         let space = space_id
             .as_deref()
             .and_then(|sid| spaces_by_id.get(sid).copied());
-        // 建议目录由后端按 space_id 解析（仅目录真实存在时给出），前端不再用空间名猜测。
+        // 建议目录由后端按空间目录集合解析（取优先级最高且真实存在的目录），前端不再用空间名猜测。
         let suggested = space.and_then(|s| {
-            target_for_space(s, &space_folders, &recent)
-                .filter(|(path, _)| Path::new(path.trim()).is_dir())
+            space_target_candidates(s, &space_folders, &recent)
+                .into_iter()
+                .find(|(path, _)| Path::new(path.trim()).is_dir())
                 .map(|(path, source)| (path.to_string(), source))
         });
         out.push(CwdCandidate {
@@ -1147,7 +1403,7 @@ fn apply_repair_in(
             let Some(old_dir) = find_body_dir(&projects, &item.old_cwd) else {
                 continue;
             };
-            let new_dir = projects.join(workspace_slug(&item.new_cwd));
+            let new_dir = projects.join(canonical_workspace_slug(&item.new_cwd));
 
             // 主正文 <sid>.jsonl
             let body = old_dir.join(format!("{}.jsonl", item.session_id));
@@ -1410,9 +1666,9 @@ mod tests {
         path.to_string_lossy().into_owned()
     }
 
-    /// 构造与生产一致的正文目录：`{root}/projects/{workspace_slug(cwd)}`。
+    /// 构造与生产一致的正文目录：`{root}/projects/{工作区目录名(cwd)}`。
     fn body_dir(root: &Path, cwd: &str) -> PathBuf {
-        root.join("projects").join(workspace_slug(cwd))
+        root.join("projects").join(canonical_workspace_slug(cwd))
     }
 
     fn store_root(root: &Path) -> PathBuf {
@@ -1610,15 +1866,147 @@ mod tests {
     }
 
     #[test]
-    fn workspace_slug_matches_observed_encoding() {
+    fn workspace_slug_matches_client_encoding() {
+        // 与客户端 compressWorkspacePathName 一致：保留大小写、空格与 Unicode，
+        // `/`、`\`、`:` 转 `-`，折叠连续 `-` 并去除两端 `-`。
         assert_eq!(
             workspace_slug("D:/projects/DemoSpace"),
-            "d-projects-DemoSpace"
+            "D-projects-DemoSpace"
+        );
+        assert_eq!(workspace_slug(r"D:\projects\DemoApp"), "D-projects-DemoApp");
+        assert_eq!(
+            workspace_slug("/Users/alice/DemoApp"),
+            "Users-alice-DemoApp"
         );
         assert_eq!(
-            workspace_slug("D:\\projects\\DemoApp"),
-            "d-projects-DemoApp"
+            workspace_slug("/Users/alice/My Project/"),
+            "Users-alice-My Project"
         );
+        assert_eq!(
+            workspace_slug("/Users/alice/我的项目"),
+            "Users-alice-我的项目"
+        );
+        assert_eq!(
+            workspace_slug("/Users/alice/--foo--/bar"),
+            "Users-alice-foo-bar"
+        );
+        assert_eq!(
+            workspace_slug("/Users/alice/.config/app"),
+            "Users-alice-.config-app"
+        );
+        assert_eq!(workspace_slug(""), "");
+    }
+
+    #[test]
+    fn workspace_slug_truncates_long_paths_with_djb2_suffix() {
+        let long_ascii = format!("/Users/alice/{}/", "a".repeat(260));
+        assert_eq!(
+            workspace_slug(&long_ascii),
+            format!("Users-alice-{}-18bfcth", "a".repeat(168))
+        );
+
+        // 多字节字符必须按完整码点截断：180 字节 = "Users-alice-" + 56 个「项」。
+        let long_cjk = format!("/Users/alice/{}", "项".repeat(90));
+        assert_eq!(
+            workspace_slug(&long_cjk),
+            format!("Users-alice-{}-1ysfrr9", "项".repeat(56))
+        );
+    }
+
+    #[test]
+    fn workspace_slug_candidates_prefer_realpath_without_windows_prefix() {
+        let root = temp_root("slug-candidates");
+        let dir = root.join("Demo App");
+        std::fs::create_dir_all(&dir).unwrap();
+        let raw = dir_str(&dir);
+        let canonical = canonicalize_plain(&raw).expect("临时目录应可解析规范路径");
+        let canonical_slug = workspace_slug(&canonical);
+        let raw_slug = workspace_slug(&raw);
+        let slugs = workspace_slug_candidates(&raw);
+        assert!(!slugs.is_empty(), "候选目录名不应为空: {slugs:?}");
+        assert_eq!(
+            slugs[0], canonical_slug,
+            "首选候选应来自 realpath 规范路径: {slugs:?}"
+        );
+        assert!(slugs[0].ends_with("-Demo App"), "{slugs:?}");
+        if raw_slug == canonical_slug {
+            assert_eq!(
+                slugs,
+                vec![canonical_slug],
+                "原始路径与规范路径编码相同时不应重复: {slugs:?}"
+            );
+        } else {
+            // Windows 8.3 短路径或 macOS `/var` 符号链接会让原始路径与规范路径不同；
+            // 此时两者都保留为候选，规范路径优先。
+            assert_eq!(
+                slugs,
+                vec![canonical_slug, raw_slug],
+                "原始路径应作为 legacy 候选保留: {slugs:?}"
+            );
+        }
+        assert!(
+            slugs.iter().all(|slug| !slug.contains('?')),
+            "不得夹带 Windows \\\\?\\ 前缀: {slugs:?}"
+        );
+    }
+
+    #[test]
+    fn find_body_dir_uses_client_encoding_for_unix_paths() {
+        let root = temp_root("find-body-unix");
+        let projects = root.join("projects");
+        let expected = projects.join("Users-alice-DemoApp");
+        std::fs::create_dir_all(&expected).unwrap();
+        std::fs::write(expected.join("s.jsonl"), b"{}").unwrap();
+        // 路径在本机不存在时按原始字符串编码，不得生成带前导 `-` 的目录名。
+        assert_eq!(
+            find_body_dir(&projects, "/Users/alice/DemoApp"),
+            Some(expected)
+        );
+    }
+
+    #[test]
+    fn dir_name_matches_handles_nfc_nfd_equivalence() {
+        let nfc = "Users-alice-caf\u{00e9}";
+        let nfd = "Users-alice-cafe\u{0301}";
+        assert!(dir_name_matches(nfc, nfd, false, true));
+        assert!(dir_name_matches(nfc, nfd, true, true));
+        assert!(!dir_name_matches(nfc, nfd, false, false));
+        assert!(!dir_name_matches(nfc, nfd, true, false));
+        assert!(dir_name_matches(
+            "Users-alice-Cafe\u{0301}",
+            nfc,
+            true,
+            true
+        ));
+        assert!(!dir_name_matches(
+            "Users-alice-Cafe\u{0301}",
+            nfc,
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn find_dir_by_slugs_handles_decomposed_directory_name() {
+        let root = temp_root("find-body-nfc");
+        let projects = root.join("projects");
+        let expected = projects.join("Users-alice-cafe\u{0301}");
+        std::fs::create_dir_all(&expected).unwrap();
+        let nfc_slug = vec!["Users-alice-caf\u{00e9}".to_string()];
+        // macOS 上 APFS 目录名可能为 NFD，而数据库 cwd 为 NFC；启用归一化回退后才能命中。
+        assert_eq!(
+            find_dir_by_slugs(&projects, &nfc_slug, true, true),
+            Some(expected)
+        );
+        assert_eq!(find_dir_by_slugs(&projects, &nfc_slug, false, false), None);
+    }
+
+    #[test]
+    fn same_dir_handles_nfc_nfd_equivalence_on_macos() {
+        let nfc = "/Users/alice/caf\u{00e9}";
+        let nfd = "/Users/alice/cafe\u{0301}";
+        assert_eq!(same_dir(nfc, nfd), cfg!(target_os = "macos"));
+        assert!(same_dir(nfc, nfc));
     }
 
     #[test]
@@ -1660,6 +2048,260 @@ mod tests {
             target_for_space(&space2, &folders2, &recent),
             Some(("E:/folder", CwdSource::SpaceFolder))
         );
+    }
+
+    #[test]
+    fn space_target_candidates_collects_all_folders_and_dedups() {
+        let space = SpaceInfo {
+            id: "s1".to_string(),
+            name: "DemoApp".to_string(),
+            primary_folder: Some("E:/primary".to_string()),
+            create_folder: Some("E:/create".to_string()),
+        };
+        let mut folders = BTreeMap::new();
+        folders.insert(
+            "s1".to_string(),
+            vec![
+                "E:/folder-a".to_string(),
+                "e:\\primary\\".to_string(), // 与 primary 同一目录（大小写/分隔符差异）→ 去重
+                "E:/folder-b".to_string(),
+            ],
+        );
+        let recent = vec!["E:/recent/DemoApp".to_string()];
+        assert_eq!(
+            space_target_candidates(&space, &folders, &recent),
+            vec![
+                ("E:/primary", CwdSource::SpacePrimaryFolder),
+                ("E:/create", CwdSource::SpacePrimaryFolder),
+                ("E:/folder-a", CwdSource::SpaceFolder),
+                ("E:/folder-b", CwdSource::SpaceFolder),
+            ],
+            "显式目录按 primary > create > space_folders 全部纳入并去重，recent 不参与"
+        );
+
+        // 显式目录全空时，才用空间名匹配的最近 workspace 兜底。
+        let bare = SpaceInfo {
+            id: "s2".to_string(),
+            name: "DemoApp".to_string(),
+            primary_folder: Some("  ".to_string()),
+            create_folder: None,
+        };
+        assert_eq!(
+            space_target_candidates(&bare, &folders, &recent),
+            vec![("E:/recent/DemoApp", CwdSource::RecentWorkspace)]
+        );
+    }
+
+    #[test]
+    fn issue_for_session_uses_space_directory_set() {
+        let root = temp_root("issue-set");
+        let primary = root.join("primary");
+        let folder = root.join("folder");
+        let outside = root.join("outside");
+        let gone = root.join("gone");
+        for d in [&primary, &folder, &outside] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let primary_str = dir_str(&primary);
+        let folder_str = dir_str(&folder);
+        let outside_str = dir_str(&outside);
+        let gone_str = dir_str(&gone);
+
+        let spaces = [SpaceInfo {
+            id: "s1".to_string(),
+            name: "DemoApp".to_string(),
+            primary_folder: Some(primary_str.clone()),
+            create_folder: None,
+        }];
+        let by_id: BTreeMap<&str, &SpaceInfo> = spaces.iter().map(|s| (s.id.as_str(), s)).collect();
+        let mut folders = BTreeMap::new();
+        folders.insert("s1".to_string(), vec![folder_str.clone()]);
+        let recent: Vec<String> = Vec::new();
+
+        // cwd 命中空间第二个文件夹（非 primary）：属于集合内 → 正常。
+        assert!(
+            issue_for_session(&folder_str, Some("s1"), false, &by_id, &folders, &recent).is_none()
+        );
+
+        // cwd 不在集合内且存在 → 不匹配，建议优先级最高的可用目录（primary）。
+        let issue = issue_for_session(&outside_str, Some("s1"), false, &by_id, &folders, &recent)
+            .expect("集合外目录应判为不匹配");
+        assert_eq!(issue.0, Some(primary_str.clone()));
+        assert_eq!(issue.1, CwdSource::SpacePrimaryFolder);
+
+        // 空间目录全部失效（陈旧配置），cwd 本身可用 → 不误报。
+        let stale_spaces = [SpaceInfo {
+            id: "s2".to_string(),
+            name: "Stale".to_string(),
+            primary_folder: Some(gone_str.clone()),
+            create_folder: None,
+        }];
+        let stale_by_id: BTreeMap<&str, &SpaceInfo> =
+            stale_spaces.iter().map(|s| (s.id.as_str(), s)).collect();
+        assert!(issue_for_session(
+            &outside_str,
+            Some("s2"),
+            false,
+            &stale_by_id,
+            &folders,
+            &recent
+        )
+        .is_none());
+
+        // primary 失效但 create 目录可用 → 仍发现不匹配，并建议可用的 create 目录。
+        let create_spaces = [SpaceInfo {
+            id: "s3".to_string(),
+            name: "CreateOk".to_string(),
+            primary_folder: Some(gone_str.clone()),
+            create_folder: Some(folder_str.clone()),
+        }];
+        let create_by_id: BTreeMap<&str, &SpaceInfo> =
+            create_spaces.iter().map(|s| (s.id.as_str(), s)).collect();
+        let issue = issue_for_session(
+            &outside_str,
+            Some("s3"),
+            false,
+            &create_by_id,
+            &folders,
+            &recent,
+        )
+        .expect("存在可用空间目录时应报不匹配");
+        assert_eq!(issue.0, Some(folder_str.clone()));
+        assert_eq!(issue.1, CwdSource::SpacePrimaryFolder);
+    }
+
+    #[test]
+    fn cwd_status_for_uses_space_directory_set() {
+        let root = temp_root("cwd-status-set");
+        let primary = root.join("primary");
+        let folder = root.join("folder");
+        let outside = root.join("outside");
+        let gone = root.join("gone");
+        for d in [&primary, &folder, &outside] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let primary_str = dir_str(&primary);
+        let folder_str = dir_str(&folder);
+        let outside_str = dir_str(&outside);
+        let gone_str = dir_str(&gone);
+
+        let spaces = [
+            SpaceInfo {
+                id: "s1".to_string(),
+                name: "DemoApp".to_string(),
+                primary_folder: Some(primary_str.clone()),
+                create_folder: None,
+            },
+            SpaceInfo {
+                id: "s2".to_string(),
+                name: "Stale".to_string(),
+                primary_folder: Some(gone_str.clone()),
+                create_folder: None,
+            },
+        ];
+        let by_id: BTreeMap<&str, &SpaceInfo> = spaces.iter().map(|s| (s.id.as_str(), s)).collect();
+        let mut folders = BTreeMap::new();
+        folders.insert("s1".to_string(), vec![folder_str.clone()]);
+        let recent: Vec<String> = Vec::new();
+
+        // 命中空间目录集合中的任一目录 → normal；集合外且集合有可用目录 → abnormal。
+        assert_eq!(
+            status_for(&folder_str, Some("s1"), false, &by_id, &folders, &recent),
+            CwdStatus::Normal
+        );
+        assert_eq!(
+            status_for(&outside_str, Some("s1"), false, &by_id, &folders, &recent),
+            CwdStatus::Abnormal
+        );
+        // 空间目录陈旧且全部失效，但会话目录可用 → normal（不误报）。
+        assert_eq!(
+            status_for(&outside_str, Some("s2"), false, &by_id, &folders, &recent),
+            CwdStatus::Normal
+        );
+    }
+
+    #[test]
+    fn cwd_classifier_uses_space_directory_set() {
+        let root = temp_root("classifier-set");
+        let primary = root.join("primary");
+        let folder = root.join("folder");
+        let outside = root.join("outside");
+        let gone = root.join("gone");
+        for d in [&primary, &folder, &outside] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let primary_str = dir_str(&primary);
+        let folder_str = dir_str(&folder);
+        let outside_str = dir_str(&outside);
+        let gone_str = dir_str(&gone);
+        let conn = create_db(&root);
+        conn.execute(
+            "INSERT INTO spaces VALUES ('s1','DemoApp',?1,'',-1)",
+            rusqlite::params![primary_str],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO space_folders VALUES ('s1', ?1)",
+            rusqlite::params![folder_str],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO spaces VALUES ('s2','Stale',?1,'',-1)",
+            rusqlite::params![gone_str],
+        )
+        .unwrap();
+
+        let mut classifier = CwdClassifier::load(&conn);
+        assert_eq!(
+            classifier.status_for(&folder_str, Some("s1"), false),
+            CwdStatus::Normal
+        );
+        assert_eq!(
+            classifier.status_for(&outside_str, Some("s1"), false),
+            CwdStatus::Abnormal
+        );
+        assert_eq!(
+            classifier.status_for(&outside_str, Some("s2"), false),
+            CwdStatus::Normal
+        );
+    }
+
+    #[test]
+    fn find_by_old_cwd_falls_back_to_existing_space_folder() {
+        let root = temp_root("find-folder");
+        let old_dir = root.join("old");
+        let folder = root.join("folder");
+        let stale = root.join("stale-not-created");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        let old_str = dir_str(&old_dir);
+        let folder_str = dir_str(&folder);
+        let conn = create_db(&root);
+        conn.execute(
+            "INSERT INTO spaces VALUES ('s1','Moved',?1,'',-1)",
+            rusqlite::params![dir_str(&stale)],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO space_folders VALUES ('s1', ?1)",
+            rusqlite::params![folder_str],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, title, cwd, space_id, deleted_at) \
+             VALUES ('s','旧会话',?1,'s1',NULL)",
+            rusqlite::params![old_str],
+        )
+        .unwrap();
+        drop(conn);
+
+        let candidates = find_by_old_cwd_in(&root, &old_str, None).unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(
+            candidates[0].suggested_cwd.as_deref(),
+            Some(folder_str.as_str())
+        );
+        assert_eq!(candidates[0].suggested_source, Some(CwdSource::SpaceFolder));
     }
 
     #[test]
