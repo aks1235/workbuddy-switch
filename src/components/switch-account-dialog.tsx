@@ -79,6 +79,10 @@ function dedupeTemporaryFiles(items: TemporaryFileInfo[]): TemporaryFileInfo[] {
 
 /** 切换账号弹窗：可勾选当前账号的会话复制到目标账号（路径 B）。 */
 export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Props) {
+  /** 完全磁盘访问 / Finder 均为 macOS 专属授权入口，Windows/Linux 下不显示；
+   *  演示模式保留禁用态按钮以维持界面展示（DemoAction 会拦截点击并提示）。 */
+  const isMac = api.isMacOSDesktop();
+  const showMacPermissionUi = isMac || api.isDemoMode();
   const [sessions, setSessions] = useState<Session[]>([]);
   const [loadingSessions, setLoadingSessions] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -330,9 +334,10 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
     }
   }
 
-  // 出现「无权限」错误时，自动每 2s 轮询一次授权状态；用户拖入 app 授权成功后自动恢复
+  // 出现「无权限」错误时，自动每 2s 轮询一次授权状态；用户拖入 app 授权成功后自动恢复。
+  // 授权面板与拖拽授权仅 macOS 可用，其他平台不启用轮询，避免无意义地反复写探针文件。
   useEffect(() => {
-    if (!open || !error.includes("无权限")) return;
+    if (!open || !isMac || !error.includes("无权限")) return;
     let cancelled = false;
     let timer: number | undefined;
     const check = async () => {
@@ -355,7 +360,7 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
       cancelled = true;
       if (timer) window.clearTimeout(timer);
     };
-  }, [error, open, variant]);
+  }, [error, isMac, open, variant]);
 
   const copyCount = selected.size;
   const syncCount = syncSelections.length;
@@ -475,29 +480,35 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
                 <div className="min-w-0 break-all">{error}</div>
                 {needsPermission && (
                   <div className="mt-2 space-y-2">
-                    <div className="rounded-md border bg-muted/60 p-3 text-xs text-muted-foreground">
-                      <p className="mb-1 font-medium text-foreground">如何授权（只需 3 步）：</p>
-                      <ol className="list-decimal space-y-1 pl-4">
-                        <li>点击下方「打开完全磁盘访问」</li>
-                        <li>
-                          把 <b>workbuddy-switch.app</b> 从 Finder 拖进面板列表（即使没提示框也直接拖），
-                          打开它的开关
-                        </li>
-                        <li>授权后这里会自动检测到，无需其他操作</li>
-                      </ol>
-                    </div>
+                    {showMacPermissionUi ? (
+                      <div className="rounded-md border bg-muted/60 p-3 text-xs text-muted-foreground">
+                        <p className="mb-1 font-medium text-foreground">如何授权（只需 3 步）：</p>
+                        <ol className="list-decimal space-y-1 pl-4">
+                          <li>点击下方「打开完全磁盘访问」</li>
+                          <li>
+                            把 <b>workbuddy-switch.app</b> 从 Finder 拖进面板列表（即使没提示框也直接拖），
+                            打开它的开关
+                          </li>
+                          <li>授权后这里会自动检测到，无需其他操作</li>
+                        </ol>
+                      </div>
+                    ) : null}
                     <div className="flex flex-wrap gap-2">
-                      <Button variant="outline" size="sm" onClick={openPermissionSettings}>
-                        <ExternalLink />
-                        打开完全磁盘访问
-                      </Button>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        onClick={() => void api.revealAppInFinder()}
-                      >
-                        在 Finder 中显示
-                      </Button>
+                      {showMacPermissionUi ? (
+                        <>
+                          <Button variant="outline" size="sm" onClick={openPermissionSettings}>
+                            <ExternalLink />
+                            打开完全磁盘访问
+                          </Button>
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={() => void api.revealAppInFinder()}
+                          >
+                            在 Finder 中显示
+                          </Button>
+                        </>
+                      ) : null}
                       <Button variant="secondary" size="sm" onClick={runPermissionCheck}>
                         立即检测
                       </Button>

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { getCreditExpiry, getStatus } from "./api";
+import { getCreditExpiry, getStatus, isMacOSDesktop } from "./api";
 
 /**
  * webui（浏览器）模式下的 HTTP 请求地址构造。
@@ -87,5 +87,50 @@ describe("webui httpCall URL 构造", () => {
       "message",
       "无法连接 workbuddy-switch 服务，请先运行 `workbuddy-switch`",
     );
+  });
+});
+
+describe("isMacOSDesktop 平台判定", () => {
+  function stubPlatform(opts: { tauri: boolean; userAgent: string; maxTouchPoints?: number }) {
+    const win: Record<string, unknown> = { location: { origin: PAGE_ORIGIN } };
+    if (opts.tauri) win.__TAURI_INTERNALS__ = {};
+    vi.stubGlobal("window", win);
+    vi.stubGlobal("navigator", {
+      userAgent: opts.userAgent,
+      maxTouchPoints: opts.maxTouchPoints ?? 0,
+    });
+  }
+
+  it("macOS Tauri 桌面宿主返回 true", () => {
+    stubPlatform({
+      tauri: true,
+      userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15",
+    });
+    expect(isMacOSDesktop()).toBe(true);
+  });
+
+  it("Windows Tauri 桌面宿主返回 false", () => {
+    stubPlatform({
+      tauri: true,
+      userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    });
+    expect(isMacOSDesktop()).toBe(false);
+  });
+
+  it("webui（浏览器）即使在 macOS UA 下也返回 false", () => {
+    stubPlatform({
+      tauri: false,
+      userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15",
+    });
+    expect(isMacOSDesktop()).toBe(false);
+  });
+
+  it("iPad 等移动宿主（Macintosh UA + 触控点）返回 false", () => {
+    stubPlatform({
+      tauri: true,
+      userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15",
+      maxTouchPoints: 5,
+    });
+    expect(isMacOSDesktop()).toBe(false);
   });
 });

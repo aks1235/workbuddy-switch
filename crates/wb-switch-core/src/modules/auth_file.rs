@@ -176,6 +176,19 @@ pub fn write_account_to_auth_file(acc: &Value, variant: WbVariant) -> Result<(),
     write_account_to_auth_file_at(acc, &auth_file_path(variant))
 }
 
+/// 写入认证文件被拒时的提示：App 管理 / 完全磁盘访问授权入口仅 macOS 存在，
+/// 其他平台改为通用排查提示（保留「无权限」前缀，前端据此展示权限告警）。
+fn permission_denied_message() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "无权限写入认证文件：请打开 系统设置→隐私与安全性→App 管理，允许本 App 控制 WorkBuddy 的数据（或为其开启『完全磁盘访问』后重试）"
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "无权限写入认证文件：请检查文件是否只读或被其他程序占用，并确认当前用户对认证文件及其所在目录有写入权限后重试"
+    }
+}
+
 fn write_account_to_auth_file_at(acc: &Value, path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -229,10 +242,7 @@ fn write_account_to_auth_file_at(acc: &Value, path: &Path) -> Result<(), String>
     if let Err(e) = atomic_write(path, &content) {
         eprintln!("[auth] atomic_write FAILED: {e}");
         if e.kind() == std::io::ErrorKind::PermissionDenied {
-            return Err(
-                "无权限写入认证文件：请打开 系统设置→隐私与安全性→App 管理，允许本 App 控制 WorkBuddy 的数据（或为其开启『完全磁盘访问』后重试）"
-                    .to_string(),
-            );
+            return Err(permission_denied_message().to_string());
         }
         return Err(e.to_string());
     }
@@ -456,6 +466,19 @@ mod tests {
         let written = read_auth_file_at(&path).unwrap();
         assert_eq!(written["auth"]["accessToken"], "test-access-token");
         assert_eq!(written["allAccounts"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn permission_denied_message_matches_platform() {
+        let message = permission_denied_message();
+        assert!(message.starts_with("无权限写入认证文件："));
+        #[cfg(target_os = "macos")]
+        assert!(message.contains("系统设置") && message.contains("完全磁盘访问"));
+        #[cfg(not(target_os = "macos"))]
+        assert!(
+            !message.contains("系统设置") && !message.contains("完全磁盘访问"),
+            "非 macOS 不应引导用户去 macOS 专属授权入口：{message}"
+        );
     }
 
     #[test]

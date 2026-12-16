@@ -220,8 +220,7 @@ function UpdateCenter({ running }: { running: boolean | undefined }) {
 
 function Layout() {
   const running = useAccountsStore((s) => s.status?.running);
-  const hasUnifiedTitleBar =
-    api.isDesktop() && typeof navigator !== "undefined" && navigator.userAgent.includes("Macintosh");
+  const hasUnifiedTitleBar = api.isMacOSDesktop();
   const sessionsNavEnabled = useSessionsNavEnabled();
   useCreditAutoRefresh();
   useWorkbuddyStatusRefresh();

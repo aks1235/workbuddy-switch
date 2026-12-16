@@ -1208,6 +1208,9 @@ function AutoRotateCard() {
 function PermissionCheckCard() {
   const authFile = useAuthFile();
   const variant = useAccountsStore((s) => s.variant);
+  /** 完全磁盘访问 / App 管理 / Finder 均为 macOS 专属，Windows/Linux 下不显示；
+   *  演示模式保留禁用态按钮以维持界面展示（DemoAction 会拦截点击并提示）。 */
+  const showMacPermissionUi = api.isMacOSDesktop() || api.isDemoMode();
   const [checking, setChecking] = useState(false);
   /** 只在失败时留在卡片内：错误文案与授权四步引导不该被几秒的 toast 吞掉。 */
   const [error, setError] = useState<string | null>(null);
@@ -1242,23 +1245,27 @@ function PermissionCheckCard() {
           <DemoAction><Button size="sm" onClick={runCheck} disabled={checking}>
             {checking ? "检测中…" : "检测权限"}
           </Button></DemoAction>
-          <DemoAction><Button
-            size="sm"
-            variant="outline"
-            onClick={() => void api.openPermissionSettings("all_files")}
-          >
-            打开完全磁盘访问
-          </Button></DemoAction>
-          <DemoAction><Button
-            size="sm"
-            variant="outline"
-            onClick={() => void api.openPermissionSettings("app_management")}
-          >
-            打开 App 管理
-          </Button></DemoAction>
-          <DemoAction><Button size="sm" variant="outline" onClick={() => void api.revealAppInFinder()}>
-            在 Finder 中显示
-          </Button></DemoAction>
+          {showMacPermissionUi ? (
+            <>
+              <DemoAction><Button
+                size="sm"
+                variant="outline"
+                onClick={() => void api.openPermissionSettings("all_files")}
+              >
+                打开完全磁盘访问
+              </Button></DemoAction>
+              <DemoAction><Button
+                size="sm"
+                variant="outline"
+                onClick={() => void api.openPermissionSettings("app_management")}
+              >
+                打开 App 管理
+              </Button></DemoAction>
+              <DemoAction><Button size="sm" variant="outline" onClick={() => void api.revealAppInFinder()}>
+                在 Finder 中显示
+              </Button></DemoAction>
+            </>
+          ) : null}
         </div>
 
         {error && (
@@ -1266,7 +1273,7 @@ function PermissionCheckCard() {
             <AlertDescription>{error}</AlertDescription>
           </Alert>
         )}
-        {error && (
+        {error && showMacPermissionUi && (
           <div className="mx-4 mb-4 border-l-2 border-destructive/50 bg-muted/30 px-3 py-2.5 text-xs text-muted-foreground sm:mx-5">
             <p className="mb-1 font-medium text-foreground">如何授权（拖拽方式）：</p>
             <ol className="list-decimal space-y-1 pl-4">

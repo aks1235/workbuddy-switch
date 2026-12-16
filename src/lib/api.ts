@@ -94,6 +94,11 @@ export function isDesktop(): boolean {
   return !isWebui() && !isMobilePlatform();
 }
 
+/** 是否为 macOS 桌面宿主：仅此类环境提供完全磁盘访问 / App 管理 / Finder 等系统授权入口。 */
+export function isMacOSDesktop(): boolean {
+  return isDesktop() && typeof navigator !== "undefined" && navigator.userAgent.includes("Macintosh");
+}
+
 /** Agent Companion 只由桌面宿主管理，不能经 WebUI 或演示模式访问。 */
 function requireCompanionDesktop(): void {
   if (demoModeEnabled) throw new Error(DEMO_UNAVAILABLE_MESSAGE);
