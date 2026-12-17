@@ -1420,6 +1420,35 @@ fn pair_content_state(
     }
 }
 
+/// 每个成员按组内全部活跃成员会话 id 归一后的行摘要（分支结构识别用）。
+///
+/// WorkBuddy 侧复制会把来源 id 全量替换为目标 id，只有把组内所有成员 id 都归一成
+/// 同一占位符，同一份历史在不同成员下的摘要才可比；其它客户端沿用各自单 id 口径。
+fn group_aligned_lines(
+    client: SessionClient,
+    views: &[MemberView],
+    active: &[usize],
+) -> Vec<Option<Vec<String>>> {
+    let session_ids: Vec<&str> = active
+        .iter()
+        .map(|&index| views[index].member.session_id.as_str())
+        .collect();
+    views
+        .iter()
+        .map(|view| {
+            let ContentState::Ready(snapshot) = &view.content else {
+                return None;
+            };
+            if client != SessionClient::Workbuddy || session_ids.is_empty() {
+                return Some(snapshot.normalized.line_digests.clone());
+            }
+            session_link::normalize_jsonl_with_session_ids(&snapshot.text, &session_ids)
+                .ok()
+                .map(|normalized| normalized.line_digests)
+        })
+        .collect()
+}
+
 fn group_payload(
     client: SessionClient,
     scope: Option<WbVariant>,
@@ -1514,7 +1543,12 @@ fn group_payload(
         }
     }
     let (safe_source, aggregate_status) = aggregate_group_state(&mut views, &active, &matrix);
-    let divergence = common_base_branches(&views, &active);
+    let divergence = if active.len() >= 3 && active.len() == views.len() {
+        let lines = group_aligned_lines(client, &views, &active);
+        common_base_branches(&lines, &active)
+    } else {
+        None
+    };
     let summary_status = if divergence.is_some() {
         "diverge"
     } else {
@@ -1599,20 +1633,20 @@ struct CommonBaseBranches {
     branches: Vec<Vec<usize>>,
 }
 
-fn common_base_branches(views: &[MemberView], active: &[usize]) -> Option<CommonBaseBranches> {
-    if active.len() < 3 || active.len() != views.len() {
+fn common_base_branches(
+    lines: &[Option<Vec<String>>],
+    active: &[usize],
+) -> Option<CommonBaseBranches> {
+    if active.len() < 3 || active.len() != lines.len() {
         return None;
     }
-    let lines = |index: usize| match &views[index].content {
-        ContentState::Ready(snapshot) => Some(snapshot.normalized.line_digests.as_slice()),
-        _ => None,
-    };
+    let lines_of = |index: usize| lines[index].as_deref();
     let mut versions: Vec<Vec<usize>> = Vec::new();
     for &index in active {
-        let content = lines(index)?;
+        let content = lines_of(index)?;
         if let Some(version) = versions
             .iter_mut()
-            .find(|version| lines(version[0]) == Some(content))
+            .find(|version| lines_of(version[0]) == Some(content))
         {
             version.push(index);
         } else {
@@ -1623,12 +1657,12 @@ fn common_base_branches(views: &[MemberView], active: &[usize]) -> Option<Common
         return None;
     }
     let common_index = versions.iter().position(|version| {
-        let common = lines(version[0]).expect("active members have readable content");
+        let common = lines_of(version[0]).expect("active members have readable content");
         versions
             .iter()
             .filter(|other| *other != version)
             .all(|other| {
-                let branch = lines(other[0]).expect("active members have readable content");
+                let branch = lines_of(other[0]).expect("active members have readable content");
                 branch.len() > common.len() && branch.starts_with(common)
             })
     })?;
@@ -1636,8 +1670,8 @@ fn common_base_branches(views: &[MemberView], active: &[usize]) -> Option<Common
     // Each remaining version must be independently advanced from the shared snapshot.
     if versions.iter().enumerate().any(|(index, branch)| {
         versions.iter().skip(index + 1).any(|other| {
-            let left = lines(branch[0]).expect("active members have readable content");
-            let right = lines(other[0]).expect("active members have readable content");
+            let left = lines_of(branch[0]).expect("active members have readable content");
+            let right = lines_of(other[0]).expect("active members have readable content");
             left.starts_with(right) || right.starts_with(left)
         })
     }) {
@@ -2272,6 +2306,14 @@ mod tests {
         })
     }
 
+    fn ready_text(text: &str, own_session_id: &str) -> ContentState {
+        ContentState::Ready(ContentSnapshot {
+            full_digest: full_digest_of(text.as_bytes()),
+            normalized: normalize_jsonl(text, own_session_id).unwrap(),
+            text: text.to_string(),
+        })
+    }
+
     fn ready_lines(ids: &[&str]) -> ContentState {
         let text = ids
             .iter()
@@ -2283,6 +2325,16 @@ mod tests {
             normalized: normalize_jsonl(&text, "unrelated-session-id").unwrap(),
             text,
         })
+    }
+
+    fn view_lines(views: &[MemberView]) -> Vec<Option<Vec<String>>> {
+        views
+            .iter()
+            .map(|view| match &view.content {
+                ContentState::Ready(snapshot) => Some(snapshot.normalized.line_digests.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     fn active_indexes(views: &[MemberView]) -> Vec<usize> {
@@ -2789,12 +2841,68 @@ mod tests {
             member_view("old-c", "e", MemberState::Active, ready_lines(&["base"])),
         ];
         assert_eq!(
-            common_base_branches(&views, &active_indexes(&views)),
+            common_base_branches(&view_lines(&views), &active_indexes(&views)),
             Some(CommonBaseBranches {
                 common: vec![0, 2, 4],
                 branches: vec![vec![1], vec![3]]
             })
         );
+    }
+
+    #[test]
+    fn branch_detection_normalizes_all_member_session_ids() {
+        let base = r#"{"ref":"session-old-a"}"#;
+        let base_and = |line: &str| format!("{base}\n{line}");
+        let views = vec![
+            member_view(
+                "old-a",
+                "a",
+                MemberState::Active,
+                ready_text(base, "session-old-a"),
+            ),
+            member_view(
+                "tip-a",
+                "b",
+                MemberState::Active,
+                ready_text(&base_and(r#"{"text":"alice"}"#), "session-tip-a"),
+            ),
+            member_view(
+                "old-b",
+                "c",
+                MemberState::Active,
+                ready_text(base, "session-old-b"),
+            ),
+            member_view(
+                "tip-b",
+                "d",
+                MemberState::Active,
+                ready_text(&base_and(r#"{"text":"bob"}"#), "session-tip-b"),
+            ),
+            member_view(
+                "old-c",
+                "e",
+                MemberState::Active,
+                ready_text(base, "session-old-c"),
+            ),
+        ];
+        let active = active_indexes(&views);
+        // 单 id 归一：旧副本对成员 id 的引用留下原文，摘要不同，认不出共同旧版。
+        assert_eq!(
+            common_base_branches(&view_lines(&views), &active),
+            None
+        );
+        // 全部活跃成员 id 归一到同一占位符后，共同旧版与独立分支可被识别。
+        let lines = group_aligned_lines(SessionClient::Workbuddy, &views, &active);
+        assert_eq!(
+            common_base_branches(&lines, &active),
+            Some(CommonBaseBranches {
+                common: vec![0, 2, 4],
+                branches: vec![vec![1], vec![3]]
+            })
+        );
+        // 其它客户端不改口径。
+        let vscode = group_aligned_lines(SessionClient::VscodeExt, &views, &active);
+        assert_eq!(common_base_branches(&vscode, &active), None);
     }
 
     #[test]
@@ -2814,7 +2922,10 @@ mod tests {
                 ready_lines(&["base", "alice", "bob"]),
             ),
         ];
-        assert_eq!(common_base_branches(&views, &active_indexes(&views)), None);
+        assert_eq!(
+            common_base_branches(&view_lines(&views), &active_indexes(&views)),
+            None
+        );
     }
 
     #[test]

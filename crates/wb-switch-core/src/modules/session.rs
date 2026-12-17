@@ -1487,7 +1487,7 @@ fn finish_copy_from_body(
     // 副本由客户端下次启动时自行迁移并写入映射行；阶段标记保留，语义为"已交接"。
     advance_operation(paths, operation, OpPhase::MappingWritten)?;
 
-    let group_id = commit_links(paths, variant, operation, &snapshot.normalized)?;
+    let group_id = commit_links(paths, variant, operation, snapshot)?;
     operation.group_id = group_id;
     advance_operation(paths, operation, OpPhase::LinksCommitted)?;
     advance_operation(paths, operation, OpPhase::Completed)?;
@@ -1528,7 +1528,7 @@ fn commit_links(
     paths: &SessionPaths,
     variant: WbVariant,
     operation: &Operation,
-    normalized: &NormalizedContent,
+    snapshot: &ContentSnapshot,
 ) -> Result<String, String> {
     let source = &operation.source;
     let target = &operation.target;
@@ -1603,7 +1603,7 @@ fn commit_links(
 
         // 本次复制的正文即来源与目标的共同基线（定向更新，不动其它配对）。
         let pair_baseline_ref = uuid::Uuid::new_v4().to_string();
-        session_link::save_baseline(paths, &pair_baseline_ref, normalized)?;
+        session_link::save_baseline(paths, &pair_baseline_ref, &snapshot.normalized)?;
         session_link::set_pair_base(
             group,
             &source_member_id,
@@ -1614,15 +1614,15 @@ fn commit_links(
 
         // 继承：来源与组内其它成员已有的历史共同基线，只有在「来源内容有序前缀
         // 包含该基线」时才能建立到新成员的基线；已有配对基线不覆盖。
-        let others: Vec<String> = group
+        let others: Vec<(String, String)> = group
             .members
             .iter()
             .filter(|member| {
                 member.member_id != source_member_id && member.member_id != target_member_id
             })
-            .map(|member| member.member_id.clone())
+            .map(|member| (member.member_id.clone(), member.session_id.clone()))
             .collect();
-        for other_id in others {
+        for (other_id, other_session_id) in others {
             if session_link::find_pair_base(group, &other_id, &target_member_id).is_some() {
                 continue;
             }
@@ -1631,8 +1631,20 @@ fn commit_links(
             else {
                 continue;
             };
+            // 继承前缀按「来源、目标与对端」三方会话 id 归一后比较：基线里的双方 id
+            // 都是占位符，只按单 id 归一会在正文引用任一方 id 时误判「不包含」。
+            let Ok(lines) = session_link::normalize_jsonl_with_session_ids(
+                &snapshot.text,
+                &[
+                    &source.session_id,
+                    &target.session_id,
+                    &other_session_id,
+                ],
+            ) else {
+                continue;
+            };
             if let Some(record) =
-                session_link::inheritable_baseline(paths, &pair, &normalized.line_digests)
+                session_link::inheritable_baseline(paths, &pair, &lines.line_digests)
             {
                 session_link::set_pair_base(
                     group,
@@ -4044,7 +4056,7 @@ enum RecoverOutcome {
 /// 目标正文现状判定（恢复的第一步）。
 enum BodyCheck {
     /// 正文与操作记录一致。
-    Verified(NormalizedContent),
+    Verified(ContentSnapshot),
     /// 尚未写入（操作停在 Prepared 阶段）。
     Absent,
     /// 中间产物被改动/丢失：停止恢复。
@@ -4058,7 +4070,7 @@ fn check_target_body(paths: &SessionPaths, operation: &Operation) -> BodyCheck {
     {
         Some(ContentState::Ready(content)) => {
             if content.normalized.total_digest == operation.expected_content_digest {
-                BodyCheck::Verified(content.normalized)
+                BodyCheck::Verified(content)
             } else {
                 BodyCheck::NeedsRecovery(
                     "目标内容与操作记录不一致（可能被其它程序改动），已停止恢复".to_string(),
@@ -4256,8 +4268,8 @@ fn recover_copy_operation(
     let read_paths = source_paths.unwrap_or(paths);
 
     // 1) 目标正文：已写成则直接复用；未写成则用当前源内容补写；被改动则停止。
-    let normalized = match check_target_body(paths, &operation) {
-        BodyCheck::Verified(normalized) => normalized,
+    let snapshot = match check_target_body(paths, &operation) {
+        BodyCheck::Verified(snapshot) => snapshot,
         BodyCheck::NeedsRecovery(reason) => return needs(reason, false),
         BodyCheck::Absent => {
             let Some(source_path) = find_project_jsonl(read_paths, &operation.source.session_id)
@@ -4294,7 +4306,7 @@ fn recover_copy_operation(
             if let Err(error) = advance_operation(paths, &mut operation, OpPhase::BodyWritten) {
                 return needs(error, true);
             }
-            source.normalized
+            source
         }
     };
 
@@ -4350,7 +4362,7 @@ fn recover_copy_operation(
     // 4) 关联与基线：已提交过就不再 commit_links，避免重复写关联存储与基线；
     // 同样先核验组与成员仍在，不能把「跳过重放」当成「产物一定还在」。
     if operation.phase < OpPhase::LinksCommitted {
-        match commit_links(paths, variant, &operation, &normalized) {
+        match commit_links(paths, variant, &operation, &snapshot) {
             Ok(group_id) => {
                 operation.group_id = group_id;
             }
@@ -5394,6 +5406,39 @@ mod tests {
         };
         assert_eq!(pair(&a, &b), pair(&b, &c), "B/C 继承自 A/B 的共同基线");
         assert_ne!(pair(&a, &c), pair(&a, &b), "A/C 是各自新建的基线");
+    }
+
+    #[test]
+    fn inheritance_compares_lines_with_peer_session_ids_normalized() {
+        let env = ready_env("inherit-peer-id");
+        let to_b = copy(&env, "uid-b", &["sess-1"]);
+        let b_id = env.first_copy_id(&to_b);
+
+        // 来源正文在旧行里出现了对端会话 id（基线里对应位置是占位符）。
+        let body = body_text("sess-1").replace("sess-1", &b_id);
+        std::fs::write(env.body_path("sess-1"), body).unwrap();
+
+        let to_c = copy(&env, "uid-c", &["sess-1"]);
+        assert_eq!(to_c["copied"].as_array().unwrap().len(), 1);
+        let group = &env.store().groups[0];
+        assert_eq!(group.members.len(), 3);
+        let member_id = |uid: &str| {
+            group
+                .members
+                .iter()
+                .find(|member| member.uid == uid)
+                .unwrap()
+                .member_id
+                .clone()
+        };
+        let (a, b, c) = (member_id("uid-a"), member_id("uid-b"), member_id("uid-c"));
+        let pair = |left: &str, right: &str| {
+            session_link::find_pair_base(group, left, right)
+                .unwrap_or_else(|| panic!("缺少成员对基线 {left}/{right}"))
+                .baseline_ref
+                .clone()
+        };
+        assert_eq!(pair(&b, &c), pair(&a, &b), "B/C 应继承 A/B 的基线");
     }
 
     #[test]
