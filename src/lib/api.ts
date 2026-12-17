@@ -14,6 +14,8 @@ import type {
   CheckinLog,
   CheckinResult,
   CwdOverride,
+  ResidualCleanResult,
+  ResidualScanReport,
   SessionCwdCandidate,
   SessionCwdDetectReport,
   SessionCwdRepairResult,
@@ -589,6 +591,44 @@ export function detectSessionCwdIssues(
   const blocked = rejectIfNotDesktop<SessionCwdDetectReport>();
   if (blocked) return blocked;
   return call("detect_session_cwd_issues", { ...variantArgs(variant), ...(uid ? { uid } : {}) });
+}
+
+/**
+ * 空间残留扫描：列出当前档位 WorkBuddy 数据目录中「已删除但磁盘仍保留」的会话产物与
+ * 数据库无记录的孤立产物（只读，不写文件、不改数据库）。仅桌面宿主可用。
+ * 传 uid 时只返回归属该账号的软删会话；孤立产物无归属记录仍会列出。
+ */
+export function scanSessionResiduals(
+  variant?: WbVariant,
+  uid?: string | null,
+): Promise<ResidualScanReport> {
+  const blocked = rejectIfNotDesktop<ResidualScanReport>();
+  if (blocked) return blocked;
+  const trimmed = uid?.trim();
+  return call("scan_session_residuals", {
+    ...variantArgs(variant),
+    ...(trimmed ? { uid: trimmed } : {}),
+  });
+}
+
+/**
+ * 空间残留清理：彻底删除选中残留会话的磁盘产物。
+ * 后端会按同一账号口径重新扫描校验，任一 id 不再是残留项或不属于该账号即整体拒绝；
+ * 仅桌面宿主可用。
+ */
+export function cleanSessionResiduals(
+  variant: WbVariant | undefined,
+  sessionIds: string[],
+  uid?: string | null,
+): Promise<ResidualCleanResult> {
+  const blocked = rejectIfNotDesktop<ResidualCleanResult>();
+  if (blocked) return blocked;
+  const trimmed = uid?.trim();
+  return call("clean_session_residuals", {
+    ...variantArgs(variant),
+    sessionIds,
+    ...(trimmed ? { uid: trimmed } : {}),
+  });
 }
 
 /** 会话工作目录修复：按旧目录检索会话（自动检测无结果时用）。传 uid 时只检索该账号。 */

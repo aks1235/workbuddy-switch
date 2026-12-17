@@ -11,9 +11,9 @@ use wb_switch_core::modules::{
     account, auth_file, checkin, codebuddy_cli, codebuddy_cn_ide, codebuddy_ide,
     codebuddy_ide_session, codebuddy_ide_session_sync, credit_usage, credits, error_log,
     export_import, jetbrains, limits, notifications, oauth, process, rate_limit_events,
-    rate_limit_hook, refresh, rotate, session, session_cwd_repair, session_groups, switch,
-    token_stats, travel, update, variant::WbVariant, vscode_ext, vscode_session,
-    vscode_session_sync,
+    rate_limit_hook, refresh, rotate, session, session_cwd_repair, session_groups,
+    session_residual, switch, token_stats, travel, update, variant::WbVariant, vscode_ext,
+    vscode_session, vscode_session_sync,
 };
 
 /// 序列化为 camelCase，与前端 `types.ts` 的 `AppStatus` 字段对齐。
@@ -697,6 +697,42 @@ pub async fn apply_session_cwd_repair_with_restart(
         let result =
             session_cwd_repair::apply_repair_with_restart(variant, &overrides, uid.as_deref())?;
         serde_json::to_value(result).map_err(|e| format!("序列化修复结果失败：{e}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 扫描空间残留：列出 WorkBuddy 中已删除但磁盘仍保留的会话产物，以及数据库无记录的
+/// 孤立产物（只读，不写文件、不改数据库）。传 `uid` 时只保留归属该账号的软删会话，
+/// 孤立产物无归属记录仍会列出。
+#[tauri::command(rename_all = "camelCase")]
+pub async fn scan_session_residuals(
+    variant: Option<String>,
+    uid: Option<String>,
+) -> Result<Value, String> {
+    let variant = WbVariant::parse(variant.as_deref());
+    tauri::async_runtime::spawn_blocking(move || {
+        let report = session_residual::scan_residuals(variant, uid.as_deref())?;
+        serde_json::to_value(report).map_err(|e| format!("序列化残留扫描结果失败：{e}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 清理空间残留：彻底删除选中残留会话的磁盘产物（先按同一账号口径重新扫描校验，
+/// 拒绝非残留或不属于该账号的项）。
+///
+/// async + spawn_blocking：删除大文件与目录遍历为阻塞 IO。
+#[tauri::command(rename_all = "camelCase")]
+pub async fn clean_session_residuals(
+    variant: Option<String>,
+    uid: Option<String>,
+    session_ids: Vec<String>,
+) -> Result<Value, String> {
+    let variant = WbVariant::parse(variant.as_deref());
+    tauri::async_runtime::spawn_blocking(move || {
+        let result = session_residual::clean_residuals(variant, uid.as_deref(), &session_ids)?;
+        serde_json::to_value(result).map_err(|e| format!("序列化残留清理结果失败：{e}"))
     })
     .await
     .map_err(|e| e.to_string())?

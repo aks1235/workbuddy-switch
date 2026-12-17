@@ -251,6 +251,67 @@ export interface SessionCwdRepairWithRestartResult extends SessionCwdRepairResul
   restartError: string | null;
 }
 
+/** 空间残留中的单个磁盘产物（正文 / 回滚日志 / 关联文件 / 子目录）。 */
+export interface ResidualArtifact {
+  /** 磁盘上的绝对路径。 */
+  path: string;
+  /** 相对 WorkBuddy `projects/` 的路径（统一使用 `/`）。 */
+  relativePath: string;
+  /** `body` | `rollback` | `dir` | `sidecar`。 */
+  kind: "body" | "rollback" | "dir" | "sidecar" | (string & {});
+  bytes: number;
+  isDir: boolean;
+  modifiedAt: number | null;
+}
+
+/**
+ * 一条可清理的空间残留会话。
+ * `reason`：`deletedSession` 为客户端已删除但磁盘仍有产物；`orphanFiles` 为数据库无记录的孤立产物。
+ */
+export interface ResidualSession {
+  sessionId: string;
+  reason: "deletedSession" | "orphanFiles" | (string & {});
+  title: string | null;
+  uid: string | null;
+  spaceId: string | null;
+  /** 所属空间名（含已软删空间）；无空间或空间行不存在时为 null。 */
+  spaceName: string | null;
+  spaceDeleted: boolean;
+  cwd: string | null;
+  deletedAt: number | null;
+  workspaces: string[];
+  totalBytes: number;
+  modifiedAt: number | null;
+  artifacts: ResidualArtifact[];
+}
+
+/** 空间残留扫描报告（只读）。 */
+export interface ResidualScanReport {
+  variant: string;
+  dataRoot: string;
+  projectsDir: string;
+  /** 扫描时 WorkBuddy 是否在运行：用于展示「可能被占用」的非阻断提醒。 */
+  workbuddyRunning: boolean;
+  items: ResidualSession[];
+  totalBytes: number;
+}
+
+/** 空间残留清理时的逐会话错误。 */
+export interface ResidualCleanError {
+  sessionId: string;
+  message: string;
+}
+
+/** 空间残留清理结果（彻底删除磁盘产物，不改数据库）。 */
+export interface ResidualCleanResult {
+  variant: string;
+  removedSessions: number;
+  removedArtifacts: number;
+  freedBytes: number;
+  removedEmptyDirs: string[];
+  errors: ResidualCleanError[];
+}
+
 /** 切换前对未完成会话写入的恢复结果。 */
 export interface SessionRecoveryReport {
   recovered: number;

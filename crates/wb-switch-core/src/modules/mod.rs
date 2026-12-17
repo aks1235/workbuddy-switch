@@ -28,6 +28,7 @@ pub mod session_backup;
 pub mod session_cwd_repair;
 pub mod session_groups;
 pub mod session_link;
+pub mod session_residual;
 pub mod switch;
 pub mod token_stats;
 pub mod travel;

@@ -246,6 +246,8 @@ pub fn run() {
             commands::find_sessions_by_old_cwd,
             commands::apply_session_cwd_repair,
             commands::apply_session_cwd_repair_with_restart,
+            commands::scan_session_residuals,
+            commands::clean_session_residuals,
             commands::list_account_sessions,
             commands::copy_sessions,
             commands::copy_sessions_cross,

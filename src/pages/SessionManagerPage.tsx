@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Folder, Loader2, MessagesSquare, RefreshCw, Search, Sparkle } from "lucide-react";
+import { Folder, Loader2, MessagesSquare, RefreshCw, Search, Sparkle, Trash2 } from "lucide-react";
 
 import { SessionCwdRepairDialog } from "@/components/session-cwd-repair-dialog";
+import { SessionResidualCleanupDialog } from "@/components/session-residual-cleanup-dialog";
 import { SessionManagerTree, smFolderLabel, smGroupKey } from "@/components/session-manager-tree";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -17,7 +18,7 @@ import { useAccountsStore } from "@/stores/accounts";
  *
  * 数据复用 `listAccountSessions`，会话树使用页面专用的 `SessionManagerTree`
  * （与切号弹框的勾选树完全独立，便于后续在树行上集成修复入口），不新增后端接口；
- * 目录修复入口复用 `SessionCwdRepairDialog`。顶部按后端返回的 `cwdStatus` 做
+ * 目录修复入口复用 `SessionCwdRepairDialog`，空间残留清理复用 `SessionResidualCleanupDialog`。顶部按后端返回的 `cwdStatus` 做
  * 「全部 / 目录正常 / 目录失效」分段筛选（缺失与异常合并为"失效"，两者都需修复），
  * 计数与列表口径一致。
  */
@@ -46,6 +47,7 @@ export default function SessionManagerPage() {
   const [cwdFilter, setCwdFilter] = useState<CwdFilter>("all");
   const [expanded, setExpanded] = useState<Set<string>>(new Set(["task", "space"]));
   const [cwdRepairOpen, setCwdRepairOpen] = useState(false);
+  const [residualOpen, setResidualOpen] = useState(false);
   const requestId = useRef(0);
   /** 进入搜索前的展开状态快照，清空搜索后还原，避免搜索改动用户的折叠偏好。 */
   const expandedBeforeSearch = useRef<Set<string> | null>(null);
@@ -101,6 +103,7 @@ export default function SessionManagerPage() {
     setError("");
     setCwdFilter("all");
     setCwdRepairOpen(false);
+    setResidualOpen(false);
     resetSearchExpansion();
     setLoading(false);
   }
@@ -112,6 +115,7 @@ export default function SessionManagerPage() {
     setError("");
     setCwdFilter("all");
     setCwdRepairOpen(false);
+    setResidualOpen(false);
     resetSearchExpansion();
     setLoading(false);
   }
@@ -192,7 +196,7 @@ export default function SessionManagerPage() {
           <div className="min-w-0">
             <h1 className="text-[28px] font-semibold tracking-tight">会话管理</h1>
             <p className="mt-2 max-w-2xl text-sm leading-6 text-muted-foreground">
-              按账号总览会话的任务与空间分布，查看工作目录状态并修复挂在旧目录的会话。
+              按账号总览会话的任务与空间分布，查看工作目录状态、修复挂在旧目录的会话，清理已删会话的空间残留。
             </p>
           </div>
           <div className="flex max-w-full flex-wrap items-center justify-end gap-2">
@@ -221,6 +225,23 @@ export default function SessionManagerPage() {
             >
               <Sparkle />
               修复会话目录
+            </Button>
+            <Button
+              variant="destructive"
+              size="sm"
+              className="shrink-0"
+              onClick={() => setResidualOpen(true)}
+              disabled={client !== "workbuddy" || !currentAccount || !api.isDesktop()}
+              title={
+                !api.isDesktop()
+                  ? "该功能仅桌面版可用：需要直接扫描并删除本机 WorkBuddy 客户端数据"
+                  : client !== "workbuddy"
+                    ? "空间残留清理仅适用于 WorkBuddy 客户端"
+                    : "列出已删除但磁盘仍保留的会话产物与孤立文件，并彻底清理"
+              }
+            >
+              <Trash2 />
+              清理空间残留
             </Button>
           </div>
         </div>
@@ -340,6 +361,18 @@ export default function SessionManagerPage() {
             : undefined
         }
         onRepaired={() => void load()}
+      />
+      <SessionResidualCleanupDialog
+        open={residualOpen}
+        onOpenChange={setResidualOpen}
+        variant={variant}
+        uid={currentAccount?.uid}
+        accountLabel={
+          currentAccount
+            ? `${displayName(currentAccount)} · ${variantLabel(variant)}`
+            : undefined
+        }
+        onCleaned={() => void load()}
       />
     </div>
   );
