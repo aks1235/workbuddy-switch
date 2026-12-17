@@ -798,6 +798,8 @@ mod tests {
     /// 事件 / 命令负载的字段契约（前端 `UpdateSnapshot` 按此解析）。
     #[test]
     fn snapshot_serializes_camel_case_contract() {
+        let _guard = lock();
+        reset();
         let value = serde_json::to_value(UpdateSnapshot::idle()).unwrap();
         assert_eq!(value["phase"], json!("idle"));
         assert_eq!(value["latest"], json!(null));
@@ -809,6 +811,7 @@ mod tests {
         assert_eq!(value["phase"], json!("readyToRestart"));
         assert_eq!(value["latest"], json!("1.2.3"));
         assert_eq!(value["percent"], json!(100));
+        reset();
     }
 
     #[test]
