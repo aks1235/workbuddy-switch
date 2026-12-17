@@ -639,11 +639,132 @@ fn session_row_owner(paths: &SessionPaths, cid: &str) -> Option<String> {
     .flatten()
 }
 
+/// 来源会话行里的有效 `space_id`。
+fn row_space_id(row: &[(String, rusqlite::types::Value)]) -> Option<String> {
+    row.iter()
+        .find(|(name, _)| name == "space_id")
+        .and_then(|(_, value)| match value {
+            rusqlite::types::Value::Text(text) => {
+                let trimmed = text.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            }
+            _ => None,
+        })
+}
+
+/// 目标账号是否拥有该有效空间（与列表读取口径一致：已软删空间不算）。
+fn target_owns_space(conn: &Connection, uid: &str, space_id: &str) -> bool {
+    if !table_exists(conn, "spaces")
+        || !column_exists(conn, "spaces", "id")
+        || !column_exists(conn, "spaces", "user_id")
+    {
+        return false;
+    }
+    let has_deleted_at = column_exists(conn, "spaces", "deleted_at");
+    let sql = if has_deleted_at {
+        "SELECT 1 FROM spaces WHERE id = ?1 AND user_id = ?2 AND (deleted_at IS NULL OR deleted_at < 0) LIMIT 1"
+    } else {
+        "SELECT 1 FROM spaces WHERE id = ?1 AND user_id = ?2 LIMIT 1"
+    };
+    conn.query_row(sql, rusqlite::params![space_id, uid], |_| Ok(()))
+        .optional()
+        .ok()
+        .flatten()
+        .is_some()
+}
+
+/// 读取来源空间名（旧库缺 `spaces` 表/列时返回 None）。
+fn source_space_name(conn: &Connection, space_id: &str) -> Option<String> {
+    if !table_exists(conn, "spaces")
+        || !column_exists(conn, "spaces", "id")
+        || !column_exists(conn, "spaces", "name")
+    {
+        return None;
+    }
+    let name: Option<String> = conn
+        .query_row(
+            "SELECT name FROM spaces WHERE id = ?1 LIMIT 1",
+            [space_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    nonempty_text(name)
+}
+
+/// 在目标账号的有效空间里按名称找同名空间。
+///
+/// 多条同名时取最早创建（缺 `created_at` 列时按 rowid），保证相同输入映射结果确定。
+fn find_target_space_by_name(conn: &Connection, uid: &str, name: &str) -> Option<String> {
+    if !table_exists(conn, "spaces")
+        || !column_exists(conn, "spaces", "id")
+        || !column_exists(conn, "spaces", "user_id")
+        || !column_exists(conn, "spaces", "name")
+    {
+        return None;
+    }
+    let has_deleted_at = column_exists(conn, "spaces", "deleted_at");
+    let order = if column_exists(conn, "spaces", "created_at") {
+        "created_at ASC, rowid ASC"
+    } else {
+        "rowid ASC"
+    };
+    let sql = if has_deleted_at {
+        format!(
+            "SELECT id FROM spaces WHERE user_id = ?1 AND name = ?2 \
+             AND (deleted_at IS NULL OR deleted_at < 0) ORDER BY {order} LIMIT 1"
+        )
+    } else {
+        format!("SELECT id FROM spaces WHERE user_id = ?1 AND name = ?2 ORDER BY {order} LIMIT 1")
+    };
+    conn.query_row(&sql, rusqlite::params![uid, name], |row| {
+        row.get::<_, Option<String>>(0)
+    })
+    .optional()
+    .ok()
+    .flatten()
+    .flatten()
+    .map(|id| id.trim().to_string())
+    .filter(|id| !id.is_empty())
+}
+
+/// 复制会话时把 `space_id` 映射到目标账号自己的空间。
+///
+/// 跨账号复制不能保留来源账号的空间 id：该空间不属于目标账号，列表读取时解析不到
+/// 空间名，界面会回退按 cwd 分组，出现与真实空间同名的“第二个空间”。规则：
+/// - 目标账号已拥有该空间：原样保留（同账号复制）；
+/// - 否则按来源空间名匹配目标账号的同名有效空间；
+/// - 找不到、来源空间不存在或旧库缺 `spaces` 表/列：置 NULL，绝不保留来源账号 id。
+fn remap_copied_space_id(
+    source_space_name: Option<&str>,
+    target_conn: &Connection,
+    target_uid: &str,
+    value: rusqlite::types::Value,
+) -> rusqlite::types::Value {
+    let rusqlite::types::Value::Text(raw) = value else {
+        return rusqlite::types::Value::Null;
+    };
+    let space_id = raw.trim();
+    if space_id.is_empty() {
+        return rusqlite::types::Value::Null;
+    }
+    if target_owns_space(target_conn, target_uid, space_id) {
+        return rusqlite::types::Value::Text(space_id.to_string());
+    }
+    source_space_name
+        .and_then(|name| find_target_space_by_name(target_conn, target_uid, name))
+        .map(rusqlite::types::Value::Text)
+        .unwrap_or(rusqlite::types::Value::Null)
+}
+
 /// 在 workbuddy.db 中把源会话行复制为新 id（动态列，覆盖 id/user_id/时间戳）。
 ///
 /// 跨档时源行与目标行分属两个库：源行从 `source_paths` 读取（跨档用只读连接），
 /// 目标行按**目标表列序取交集**写入——目标存在而源没有的列不写，由库默认值补齐，
 /// 不写 NULL 破坏约束（design §2.3；旧版客户端列少时靠这条兼容）。
+/// `space_id` 不照抄：跨账号复制时按目标账号的同名空间重映射或置空（见
+/// [`remap_copied_space_id`]），避免副本引用来源账号的空间。
 /// 与旧实现不同：db/表/源行缺失都显式返回，不再静默 Ok。
 fn insert_session_copy(
     source_paths: &SessionPaths,
@@ -659,6 +780,8 @@ fn insert_session_copy(
     }
     let src_db = source_paths.workbuddy_db();
     let same_db = src_db == dst_db;
+    // 来源空间名需在源连接关闭前读取，供跨账号复制按同名空间映射。
+    let mut source_space_name_value: Option<String> = None;
     let source_row = if src_db.is_file() {
         // 同档沿用读写连接（与改造前一致）；跨档对源档只读，不触碰源档 WAL 恢复。
         let Some(conn) = open_db(&src_db, !same_db) else {
@@ -667,7 +790,15 @@ fn insert_session_copy(
         if !table_exists(&conn, "sessions") {
             return Ok(DbCopyOutcome::NoSessionsTable);
         }
-        read_source_session_row(&conn, cid, source_uid)?
+        match read_source_session_row(&conn, cid, source_uid)? {
+            Some(row) => {
+                source_space_name_value = row_space_id(&row)
+                    .as_deref()
+                    .and_then(|space_id| source_space_name(&conn, space_id));
+                Some(row)
+            }
+            None => None,
+        }
     } else {
         None
     };
@@ -704,6 +835,9 @@ fn insert_session_copy(
             "user_id" => rusqlite::types::Value::Text(target_uid.to_string()),
             "created_at" | "updated_at" => rusqlite::types::Value::Integer(now_ms()),
             "deleted_at" => rusqlite::types::Value::Null,
+            "space_id" => {
+                remap_copied_space_id(source_space_name_value.as_deref(), &conn, target_uid, value)
+            }
             _ => value,
         };
         cols.push(col.clone());
@@ -6363,6 +6497,121 @@ mod tests {
         assert_eq!(title, "旧标题"); // 普通列原样保留
         assert_eq!(deleted_at, None);
         assert_eq!(is_playground, 0);
+    }
+
+    #[test]
+    fn insert_session_copy_keeps_owned_space_and_remaps_cross_account_space() {
+        let env = ready_env("insert-space-map");
+        {
+            let conn = Connection::open(env.paths.workbuddy_db()).unwrap();
+            conn.execute_batch(
+                "ALTER TABLE sessions ADD COLUMN space_id TEXT;
+                 CREATE TABLE spaces (
+                     id TEXT PRIMARY KEY,
+                     user_id TEXT NOT NULL,
+                     name TEXT,
+                     deleted_at INTEGER,
+                     created_at INTEGER
+                 );
+                 INSERT INTO spaces (id, user_id, name, deleted_at, created_at) VALUES
+                     ('sp-a', 'uid-a', '示例空间', -1, 100),
+                     ('sp-b-old', 'uid-b', '示例空间', -1, 150),
+                     ('sp-b', 'uid-b', '示例空间', -1, 200),
+                     ('sp-b-other', 'uid-b', '其他空间', -1, 300);
+                 INSERT INTO sessions (id, user_id, title, cwd, created_at, updated_at, deleted_at, is_playground, space_id)
+                 VALUES ('src-1', 'uid-a', '来源会话', '/ws', 1000, 2000, NULL, 0, 'sp-a');",
+            )
+            .unwrap();
+        }
+        let paths = env.paths();
+
+        // 同账号复制：目标账号拥有该空间 id，原样保留。
+        assert_eq!(
+            insert_session_copy(&paths, &paths, "same-1", "src-1", "uid-a", "uid-a").unwrap(),
+            DbCopyOutcome::Inserted
+        );
+        // 跨账号复制：按来源空间名映射到目标账号同名空间，多条同名取最早创建。
+        assert_eq!(
+            insert_session_copy(&paths, &paths, "new-1", "src-1", "uid-a", "uid-b").unwrap(),
+            DbCopyOutcome::Inserted
+        );
+        let conn = Connection::open(paths.workbuddy_db()).unwrap();
+        let space_of = |id: &str| -> Option<String> {
+            conn.query_row("SELECT space_id FROM sessions WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(space_of("same-1").as_deref(), Some("sp-a"));
+        assert_eq!(space_of("new-1").as_deref(), Some("sp-b-old"));
+    }
+
+    #[test]
+    fn insert_session_copy_nulls_space_without_target_counterpart() {
+        let env = ready_env("insert-space-null");
+        {
+            let conn = Connection::open(env.paths.workbuddy_db()).unwrap();
+            conn.execute_batch(
+                "ALTER TABLE sessions ADD COLUMN space_id TEXT;
+                 CREATE TABLE spaces (
+                     id TEXT PRIMARY KEY,
+                     user_id TEXT NOT NULL,
+                     name TEXT,
+                     deleted_at INTEGER
+                 );
+                 INSERT INTO spaces (id, user_id, name, deleted_at) VALUES
+                     ('sp-a', 'uid-a', '示例空间', -1),
+                     ('sp-b-dead', 'uid-b', '示例空间', 1797218597716),
+                     ('sp-b-other', 'uid-b', '其他空间', -1);
+                 INSERT INTO sessions (id, user_id, title, cwd, created_at, updated_at, deleted_at, is_playground, space_id)
+                 VALUES ('src-1', 'uid-a', '来源会话', '/ws', 1000, 2000, NULL, 0, 'sp-a');",
+            )
+            .unwrap();
+        }
+        let paths = env.paths();
+        // 目标账号只有已删同名空间或不同名空间：置 NULL，绝不保留来源账号空间 id。
+        assert_eq!(
+            insert_session_copy(&paths, &paths, "new-1", "src-1", "uid-a", "uid-b").unwrap(),
+            DbCopyOutcome::Inserted
+        );
+        let conn = Connection::open(paths.workbuddy_db()).unwrap();
+        let space: Option<String> = conn
+            .query_row(
+                "SELECT space_id FROM sessions WHERE id = 'new-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(space, None);
+    }
+
+    #[test]
+    fn insert_session_copy_nulls_space_when_spaces_table_missing() {
+        let env = ready_env("insert-space-legacy");
+        {
+            let conn = Connection::open(env.paths.workbuddy_db()).unwrap();
+            conn.execute_batch(
+                "ALTER TABLE sessions ADD COLUMN space_id TEXT;
+                 INSERT INTO sessions (id, user_id, title, cwd, created_at, updated_at, deleted_at, is_playground, space_id)
+                 VALUES ('src-1', 'uid-a', '来源会话', '/ws', 1000, 2000, NULL, 0, 'sp-legacy');",
+            )
+            .unwrap();
+        }
+        let paths = env.paths();
+        // 旧库缺 spaces 表：无法确认归属，置 NULL 而不是照抄来源账号的 id。
+        assert_eq!(
+            insert_session_copy(&paths, &paths, "new-1", "src-1", "uid-a", "uid-b").unwrap(),
+            DbCopyOutcome::Inserted
+        );
+        let conn = Connection::open(paths.workbuddy_db()).unwrap();
+        let space: Option<String> = conn
+            .query_row(
+                "SELECT space_id FROM sessions WHERE id = 'new-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(space, None);
     }
 
     #[test]
