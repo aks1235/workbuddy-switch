@@ -1420,12 +1420,42 @@ fn pair_content_state(
     }
 }
 
+/// 成对判定用的成员内容：WorkBuddy 侧按双方会话 id 重算行摘要；
+/// VS Code / CodeBuddy IDE 侧按双方会话 id 重新读取会话目录。
+fn pair_member_content(
+    client: SessionClient,
+    root: Option<&PathBuf>,
+    spec: Option<SessionStoreSpec>,
+    member: &LinkMember,
+    content: &ContentState,
+    peer_session_id: &str,
+) -> ContentState {
+    match client {
+        SessionClient::Workbuddy => {
+            pair_content_state(client, content, &member.session_id, peer_session_id)
+        }
+        _ => match (root, spec) {
+            (Some(root), Some(spec)) => vscode_session_sync::session_content_with_ids(
+                spec,
+                root,
+                &member.uid,
+                &member.session_id,
+                &[peer_session_id],
+            ),
+            _ => content.clone(),
+        },
+    }
+}
+
 /// 每个成员按组内全部活跃成员会话 id 归一后的行摘要（分支结构识别用）。
 ///
-/// WorkBuddy 侧复制会把来源 id 全量替换为目标 id，只有把组内所有成员 id 都归一成
-/// 同一占位符，同一份历史在不同成员下的摘要才可比；其它客户端沿用各自单 id 口径。
+/// 复制 / 同步会把来源 id 替换为目标 id（或在正文里保留旧引用），只有把组内所有成员
+/// 会话 id 都归一成同一占位符，同一份历史在不同成员下的摘要才可比；缺少读取位置时
+/// 不猜测，返回 None。
 fn group_aligned_lines(
     client: SessionClient,
+    root: Option<&PathBuf>,
+    spec: Option<SessionStoreSpec>,
     views: &[MemberView],
     active: &[usize],
 ) -> Vec<Option<Vec<String>>> {
@@ -1435,16 +1465,31 @@ fn group_aligned_lines(
         .collect();
     views
         .iter()
-        .map(|view| {
-            let ContentState::Ready(snapshot) = &view.content else {
-                return None;
-            };
-            if client != SessionClient::Workbuddy || session_ids.is_empty() {
-                return Some(snapshot.normalized.line_digests.clone());
+        .map(|view| match client {
+            SessionClient::Workbuddy => {
+                let ContentState::Ready(snapshot) = &view.content else {
+                    return None;
+                };
+                if session_ids.is_empty() {
+                    return Some(snapshot.normalized.line_digests.clone());
+                }
+                session_link::normalize_jsonl_with_session_ids(&snapshot.text, &session_ids)
+                    .ok()
+                    .map(|normalized| normalized.line_digests)
             }
-            session_link::normalize_jsonl_with_session_ids(&snapshot.text, &session_ids)
-                .ok()
-                .map(|normalized| normalized.line_digests)
+            _ => match (root, spec) {
+                (Some(root), Some(spec)) => match vscode_session_sync::session_content_with_ids(
+                    spec,
+                    root,
+                    &view.member.uid,
+                    &view.member.session_id,
+                    &session_ids,
+                ) {
+                    ContentState::Ready(snapshot) => Some(snapshot.normalized.line_digests),
+                    _ => None,
+                },
+                _ => None,
+            },
         })
         .collect()
 }
@@ -1517,16 +1562,20 @@ fn group_payload(
             }
             let source = &views[source_index];
             let target = &views[target_index];
-            let source_content = pair_content_state(
+            let source_content = pair_member_content(
                 client,
+                root.as_ref(),
+                spec,
+                &source.member,
                 &source.content,
-                &source.member.session_id,
                 &target.member.session_id,
             );
-            let target_content = pair_content_state(
+            let target_content = pair_member_content(
                 client,
+                root.as_ref(),
+                spec,
+                &target.member,
                 &target.content,
-                &target.member.session_id,
                 &source.member.session_id,
             );
             let baseline = session_link::load_pair_baseline(
@@ -1544,7 +1593,7 @@ fn group_payload(
     }
     let (safe_source, aggregate_status) = aggregate_group_state(&mut views, &active, &matrix);
     let divergence = if active.len() >= 3 && active.len() == views.len() {
-        let lines = group_aligned_lines(client, &views, &active);
+        let lines = group_aligned_lines(client, root.as_ref(), spec, &views, &active);
         common_base_branches(&lines, &active)
     } else {
         None
@@ -2887,12 +2936,9 @@ mod tests {
         ];
         let active = active_indexes(&views);
         // 单 id 归一：旧副本对成员 id 的引用留下原文，摘要不同，认不出共同旧版。
-        assert_eq!(
-            common_base_branches(&view_lines(&views), &active),
-            None
-        );
+        assert_eq!(common_base_branches(&view_lines(&views), &active), None);
         // 全部活跃成员 id 归一到同一占位符后，共同旧版与独立分支可被识别。
-        let lines = group_aligned_lines(SessionClient::Workbuddy, &views, &active);
+        let lines = group_aligned_lines(SessionClient::Workbuddy, None, None, &views, &active);
         assert_eq!(
             common_base_branches(&lines, &active),
             Some(CommonBaseBranches {
@@ -2900,8 +2946,8 @@ mod tests {
                 branches: vec![vec![1], vec![3]]
             })
         );
-        // 其它客户端不改口径。
-        let vscode = group_aligned_lines(SessionClient::VscodeExt, &views, &active);
+        // 其它客户端缺少数据目录时不猜测，不会把无法读取的内容识别成分支。
+        let vscode = group_aligned_lines(SessionClient::VscodeExt, None, None, &views, &active);
         assert_eq!(common_base_branches(&vscode, &active), None);
     }
 

@@ -1635,11 +1635,7 @@ fn commit_links(
             // 都是占位符，只按单 id 归一会在正文引用任一方 id 时误判「不包含」。
             let Ok(lines) = session_link::normalize_jsonl_with_session_ids(
                 &snapshot.text,
-                &[
-                    &source.session_id,
-                    &target.session_id,
-                    &other_session_id,
-                ],
+                &[&source.session_id, &target.session_id, &other_session_id],
             ) else {
                 continue;
             };
@@ -2437,11 +2433,8 @@ fn plan_sync_selection(
         &source_member.session_id,
         &target_member.session_id,
     );
-    let target_content = member_pair_content_state(
-        paths,
-        &target_member.session_id,
-        &source_member.session_id,
-    );
+    let target_content =
+        member_pair_content_state(paths, &target_member.session_id, &source_member.session_id);
     let baseline = session_link::load_pair_baseline(
         paths,
         group,
@@ -7735,16 +7728,10 @@ mod tests {
         let paths = env.paths();
         let source_member = session_link::active_member_for(group, "uid-a").unwrap();
         let target_member = session_link::active_member_for(group, "uid-b").unwrap();
-        let source_content = member_pair_content_state(
-            &paths,
-            &source_member.session_id,
-            &target_member.session_id,
-        );
-        let target_content = member_pair_content_state(
-            &paths,
-            &target_member.session_id,
-            &source_member.session_id,
-        );
+        let source_content =
+            member_pair_content_state(&paths, &source_member.session_id, &target_member.session_id);
+        let target_content =
+            member_pair_content_state(&paths, &target_member.session_id, &source_member.session_id);
         let baseline = session_link::load_pair_baseline(
             &paths,
             group,
@@ -8510,16 +8497,10 @@ mod tests {
             .unwrap();
         let source_member = session_link::active_member_for(g, "uid-a").unwrap();
         let target_member = session_link::active_member_for(g, "uid-b").unwrap();
-        let source_content = member_pair_content_state(
-            &paths,
-            &source_member.session_id,
-            &target_member.session_id,
-        );
-        let target_content = member_pair_content_state(
-            &paths,
-            &target_member.session_id,
-            &source_member.session_id,
-        );
+        let source_content =
+            member_pair_content_state(&paths, &source_member.session_id, &target_member.session_id);
+        let target_content =
+            member_pair_content_state(&paths, &target_member.session_id, &source_member.session_id);
         let baseline = session_link::load_pair_baseline(
             &paths,
             g,

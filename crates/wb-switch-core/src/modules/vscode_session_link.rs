@@ -47,6 +47,18 @@ const DERIVE_PREFIX: &str = "vscode-session-link:v1";
 /// `text` 存放会话索引原文：VS Code 侧没有单一正文字段，写入以文件为单位（见
 /// [`translate_session_index`] / [`translate_message`]），该字段不参与写入。
 pub fn read_session_content(conv_dir: &Path, conversation_id: &str) -> ContentState {
+    read_session_content_with_ids(conv_dir, conversation_id, &[])
+}
+
+/// 与 [`read_session_content`] 相同，但把对端会话 id 一并归一为 [`SESSION_ID_MARKER`]。
+///
+/// 同步写入只翻译消息 / 请求 id，不保证会话 id 引用被改写；成对比较时把双方会话 id
+/// 都归一到同一占位符，正文里引用任一方会话 id 才不会造成假分歧。
+pub fn read_session_content_with_ids(
+    conv_dir: &Path,
+    conversation_id: &str,
+    peer_conversation_ids: &[&str],
+) -> ContentState {
     let index_path = conv_dir.join("index.json");
     let index_bytes = match std::fs::read(&index_path) {
         Ok(bytes) => bytes,
@@ -64,7 +76,7 @@ pub fn read_session_content(conv_dir: &Path, conversation_id: &str) -> ContentSt
         return ContentState::Unavailable("会话内容为空，无法确认".to_string());
     }
 
-    let placeholders = placeholder_map(&index, conversation_id);
+    let placeholders = placeholder_map_with_peers(&index, conversation_id, peer_conversation_ids);
     let mut line_digests: Vec<String> = Vec::with_capacity(messages.len());
     let mut raw = Vec::new();
     push_len_prefixed(&mut raw, &index_bytes);
@@ -131,6 +143,16 @@ fn message_id(message: &Value) -> Option<String> {
 ///
 /// 同一逻辑会话的源与副本 id 不同但**顺序一致**，因此两侧得到同一套占位符，逐条摘要可比。
 fn placeholder_map(index: &Value, conversation_id: &str) -> BTreeMap<String, String> {
+    placeholder_map_with_peers(index, conversation_id, &[])
+}
+
+/// 占位符表：消息 / 请求 id 按索引顺序编号，自身与对端会话 id 统一指向
+/// [`SESSION_ID_MARKER`]（重复 / 空白 id 忽略，长 id 不影响精确匹配替换）。
+fn placeholder_map_with_peers(
+    index: &Value,
+    conversation_id: &str,
+    peer_conversation_ids: &[&str],
+) -> BTreeMap<String, String> {
     let mut map: BTreeMap<String, String> = BTreeMap::new();
     if let Some(messages) = index.get("messages").and_then(Value::as_array) {
         for (index, message) in messages.iter().enumerate() {
@@ -156,6 +178,12 @@ fn placeholder_map(index: &Value, conversation_id: &str) -> BTreeMap<String, Str
     let own_id = conversation_id.trim();
     if !own_id.is_empty() {
         map.insert(own_id.to_string(), SESSION_ID_MARKER.to_string());
+    }
+    for peer in peer_conversation_ids {
+        let peer_id = peer.trim();
+        if !peer_id.is_empty() {
+            map.insert(peer_id.to_string(), SESSION_ID_MARKER.to_string());
+        }
     }
     map
 }
@@ -538,6 +566,44 @@ mod tests {
         let a = read_session_content(&source, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
         let b = read_session_content(&copy, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
         assert_eq!(digest_of(&a), digest_of(&b));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 双 id 口径：正文引用任一方会话 id 时，两侧都映射到同一占位符后摘要相等；
+    /// 单 id 口径下这类引用不对称，会留下假差异。
+    #[test]
+    fn pair_session_ids_normalize_both_sides() {
+        let root = temp_dir("pair-ids");
+        let source_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let copy_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let source = seed_conversation(
+            &root,
+            &Seed {
+                conv_id: source_id,
+                extra_fields: vec![("sessionId", source_id), ("peerSessionId", copy_id)],
+                ..Seed::default()
+            },
+        );
+        let copy = seed_conversation(
+            &root,
+            &Seed {
+                conv_id: copy_id,
+                msg_ids: [
+                    "44444444444444444444444444444444",
+                    "55555555555555555555555555555555",
+                ],
+                req_id: "66666666666666666666666666666666",
+                extra_fields: vec![("sessionId", source_id), ("peerSessionId", copy_id)],
+                ..Seed::default()
+            },
+        );
+        let source_single = read_session_content(&source, source_id);
+        let copy_single = read_session_content(&copy, copy_id);
+        assert_ne!(digest_of(&source_single), digest_of(&copy_single));
+
+        let source_pair = read_session_content_with_ids(&source, source_id, &[copy_id]);
+        let copy_pair = read_session_content_with_ids(&copy, copy_id, &[source_id]);
+        assert_eq!(digest_of(&source_pair), digest_of(&copy_pair));
         let _ = std::fs::remove_dir_all(&root);
     }
 

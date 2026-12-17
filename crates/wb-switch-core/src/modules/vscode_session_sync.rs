@@ -123,13 +123,40 @@ pub(crate) fn session_location_and_content(
     uid: &str,
     conversation_id: &str,
 ) -> Option<(String, String, ContentState)> {
+    session_location_and_ids(spec, root, uid, conversation_id, &[])
+}
+
+/// 读取会话内容，并把给定会话 id 列表一并归一为占位符（成对判定 / 多成员分组用）。
+pub(crate) fn session_content_with_ids(
+    spec: SessionStoreSpec,
+    root: &Path,
+    uid: &str,
+    conversation_id: &str,
+    peer_conversation_ids: &[&str],
+) -> ContentState {
+    session_location_and_ids(spec, root, uid, conversation_id, peer_conversation_ids)
+        .map(|(_, _, content)| content)
+        .unwrap_or(ContentState::Missing)
+}
+
+fn session_location_and_ids(
+    spec: SessionStoreSpec,
+    root: &Path,
+    uid: &str,
+    conversation_id: &str,
+    peer_conversation_ids: &[&str],
+) -> Option<(String, String, ContentState)> {
     let index = conversation_index(spec, root, uid);
     let locator = index.get(conversation_id)?;
     let dir = conversation_dir(spec, root, uid, &locator.workspace_hash, conversation_id);
     Some((
         locator.workspace_hash.clone(),
         locator.title.clone(),
-        vscode_session_link::read_session_content(&dir, conversation_id),
+        vscode_session_link::read_session_content_with_ids(
+            &dir,
+            conversation_id,
+            peer_conversation_ids,
+        ),
     ))
 }
 
@@ -171,9 +198,20 @@ impl SyncContext<'_> {
     }
 
     /// 会话内容状态；索引里找不到该会话（被删除/改归属）时按 `Missing`（判定侧得到 unknown）。
-    fn content_of(&self, uid: &str, conversation_id: &str) -> ContentState {
+    ///
+    /// 成对比较口径：调用方必须给出对端会话 id，双方会话 id 都会归一为占位符。
+    fn content_of(
+        &self,
+        uid: &str,
+        conversation_id: &str,
+        peer_conversation_id: &str,
+    ) -> ContentState {
         match self.dir_of(uid, conversation_id) {
-            Some(dir) => vscode_session_link::read_session_content(&dir, conversation_id),
+            Some(dir) => vscode_session_link::read_session_content_with_ids(
+                &dir,
+                conversation_id,
+                &[peer_conversation_id],
+            ),
             None => ContentState::Missing,
         }
     }
@@ -324,8 +362,8 @@ fn register_one(
     let paths = context.paths;
     let source_uid = context.source_uid;
     let target_uid = context.target_uid;
-    let source_content = ready_content(context, source_uid, source_id, "来源")?;
-    let target_content = ready_content(context, target_uid, target_id, "副本")?;
+    let source_content = ready_content(context, source_uid, source_id, target_id, "来源")?;
+    let target_content = ready_content(context, target_uid, target_id, source_id, "副本")?;
     // 基线只能建立在「双方内容确实一致」之上：不一致时不登记，
     // 让该会话以「未关联」呈现，而不是留下一条错误的共同基线。
     if source_content.normalized.line_digests != target_content.normalized.line_digests {
@@ -457,9 +495,10 @@ fn ready_content(
     context: &SyncContext<'_>,
     uid: &str,
     conversation_id: &str,
+    peer_conversation_id: &str,
     what: &str,
 ) -> Result<ContentSnapshot, String> {
-    match context.content_of(uid, conversation_id) {
+    match context.content_of(uid, conversation_id, peer_conversation_id) {
         ContentState::Ready(snapshot) => Ok(snapshot),
         ContentState::Missing => Err(format!("已复制但找不到{what}内容，未建立关联")),
         ContentState::Unavailable(reason) => Err(format!("内容无法确认（{reason}），未建立关联")),
@@ -711,8 +750,16 @@ fn preview_group_item(context: &SyncContext<'_>, group: &LinkGroup) -> Value {
         &source_member.member_id,
         &target_member.member_id,
     );
-    let source_content = context.content_of(context.source_uid, &source_member.session_id);
-    let target_content = context.content_of(context.target_uid, &target_member.session_id);
+    let source_content = context.content_of(
+        context.source_uid,
+        &source_member.session_id,
+        &target_member.session_id,
+    );
+    let target_content = context.content_of(
+        context.target_uid,
+        &target_member.session_id,
+        &source_member.session_id,
+    );
     let decision = session_link::decide_sync(&source_content, &target_content, &baseline);
     let reason = decision.reason.clone();
     let modes: Vec<&str> = decision
@@ -1001,10 +1048,16 @@ fn plan_sync_item(
         return skip("找不到会话所在的工作区，检查结果已失效".to_string());
     };
     // 重新加载正文、基线与判定，再与凭据逐项核对；任一变化都跳过（含显式覆盖）。
-    let source_content =
-        vscode_session_link::read_session_content(&source_dir, &source_member.session_id);
-    let target_content =
-        vscode_session_link::read_session_content(&target_dir, &target_member.session_id);
+    let source_content = vscode_session_link::read_session_content_with_ids(
+        &source_dir,
+        &source_member.session_id,
+        &[&target_member.session_id],
+    );
+    let target_content = vscode_session_link::read_session_content_with_ids(
+        &target_dir,
+        &target_member.session_id,
+        &[&source_member.session_id],
+    );
     let baseline = session_link::load_pair_baseline(
         context.paths,
         group,
@@ -1515,8 +1568,11 @@ fn overwrite(paths: &SessionPaths, plan: &SyncItemPlan) -> Result<Value, String>
     }
 
     // 4) 复算核验：重建后的记录摘要必须与来源一致，否则整目录回滚。
-    let rebuilt =
-        vscode_session_link::read_session_content(&plan.target_dir, &plan.target_conversation_id);
+    let rebuilt = vscode_session_link::read_session_content_with_ids(
+        &plan.target_dir,
+        &plan.target_conversation_id,
+        &[&plan.source_conversation_id],
+    );
     let verified = matches!(
         &rebuilt,
         ContentState::Ready(snapshot)
@@ -2073,6 +2129,75 @@ mod tests {
                 digests(&fixture.src_conv_dir(), CONV_SRC)
             );
         }
+    }
+
+    /// 把一条消息的 `extra.sessionId` 设为指定会话 id（造「正文引用会话 id」的现场）。
+    fn set_extra_session_id(conv_dir: &Path, msg_id: &str, conv_id: &str) {
+        let path = conv_dir.join(format!("messages/{msg_id}.json"));
+        let mut value: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let mut extra: Value = serde_json::from_str(value["extra"].as_str().unwrap()).unwrap();
+        extra["sessionId"] = json!(conv_id);
+        value["extra"] = json!(extra.to_string());
+        std::fs::write(&path, value.to_string()).unwrap();
+    }
+
+    /// 消息 `extra` 字面引用会话 id：复制 / 同步写入不改写这类引用时，
+    /// 双方会话 id 都归一后仍能登记、预览为一致，并在追加同步后重新判定为一致。
+    #[test]
+    fn conversation_id_references_use_pair_normalization_in_sync_flow() {
+        let fixture = Fixture::new("pair-conv-id");
+        seed_source(&fixture);
+        set_extra_session_id(&fixture.src_conv_dir(), MSG_1, CONV_SRC);
+        set_extra_session_id(&fixture.src_conv_dir(), MSG_2, CONV_SRC);
+
+        // AlwaysNew 复制：副本会话 id 与来源不同，且写入不改写 extra 里的会话 id。
+        let target_conv = copy_and_register(&fixture);
+        assert_ne!(target_conv, CONV_SRC);
+
+        append_round(&fixture, MSG_3, MSG_4, REQ_2, "继续");
+        set_extra_session_id(&fixture.src_conv_dir(), MSG_3, CONV_SRC);
+        set_extra_session_id(&fixture.src_conv_dir(), MSG_4, CONV_SRC);
+
+        let preview =
+            links_preview_at(&fixture.root, &fixture.paths(), SRC_UID, &target_acc()).unwrap();
+        let item = &preview["groups"][0];
+        assert_eq!(item["verdict"], "fastForward", "{preview}");
+        let result = sync_selected_at(
+            &fixture.root,
+            &fixture.paths(),
+            SRC_UID,
+            &target_acc(),
+            &[selection(
+                item["groupId"].as_str().unwrap(),
+                item["previewToken"].as_str().unwrap(),
+                SyncMode::FastForward,
+            )],
+        )
+        .unwrap();
+        assert_eq!(result["synced"].as_array().unwrap().len(), 1, "{result}");
+        assert!(result["errors"].as_array().unwrap().is_empty(), "{result}");
+
+        let source = vscode_session_link::read_session_content_with_ids(
+            &fixture.src_conv_dir(),
+            CONV_SRC,
+            &[&target_conv],
+        );
+        let target = vscode_session_link::read_session_content_with_ids(
+            &fixture.dst_conv_dir(&target_conv),
+            &target_conv,
+            &[CONV_SRC],
+        );
+        let (ContentState::Ready(source), ContentState::Ready(target)) = (source, target) else {
+            panic!("双方内容应可验证");
+        };
+        assert_eq!(
+            source.normalized.line_digests,
+            target.normalized.line_digests
+        );
+        let after =
+            links_preview_at(&fixture.root, &fixture.paths(), SRC_UID, &target_acc()).unwrap();
+        assert_eq!(after["groups"][0]["verdict"], "identical", "{after}");
     }
 
     /// AC1：复制成功后出现 1 个组、2 个 active 成员、1 条配对基线；重复复制不产生重复组。

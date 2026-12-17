@@ -205,10 +205,7 @@ pub fn read_content_snapshot(path: &Path, own_session_id: &str) -> ContentState 
 /// 读取正文快照并按给定会话 id 集合归一；其余语义与 [`read_content_snapshot`] 一致。
 ///
 /// 同一关联对的判定传入双方成员的 id，见 [`normalize_jsonl_with_session_ids`]。
-pub fn read_content_snapshot_with_session_ids(
-    path: &Path,
-    session_ids: &[&str],
-) -> ContentState {
+pub fn read_content_snapshot_with_session_ids(path: &Path, session_ids: &[&str]) -> ContentState {
     let before = match std::fs::metadata(path) {
         Ok(meta) => meta,
         Err(error) if error.kind() == ErrorKind::NotFound => return ContentState::Missing,
@@ -1849,10 +1846,7 @@ mod tests {
         assert_eq!(original_pair, copy_pair, "双方 id 都应归一为同一标记");
         // 写入侧只含目标 id，按单 id 归一的基线口径与对端归一结果一致。
         let baseline_normalized = normalize_jsonl(&copy, b).unwrap();
-        assert_eq!(
-            baseline_normalized.line_digests,
-            original_pair.line_digests
-        );
+        assert_eq!(baseline_normalized.line_digests, original_pair.line_digests);
         let ready = |text: &str, normalized: &NormalizedContent| {
             ContentState::Ready(ContentSnapshot {
                 text: text.to_string(),
