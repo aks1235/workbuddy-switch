@@ -246,8 +246,18 @@ export function SessionCwdRepairDialog({
     try {
       const data = await api.applySessionCwdRepairWithRestart(variant, overrides, uid ?? undefined);
       setResult(data);
-      toast.success(`已修复 ${data.sessionsUpdated} 条会话`);
       onRepaired?.();
+      if (data.restartError) {
+        // 修复已落盘但重启失败：留在弹框内展示恢复清单与手工启动提示。
+        toast.error(`已修复 ${data.sessionsUpdated} 条会话，但 WorkBuddy 重新启动失败`);
+      } else {
+        toast.success(
+          `已修复 ${data.sessionsUpdated} 条会话` +
+            (data.bodiesMoved > 0 ? `，迁移正文 ${data.bodiesMoved} 个` : "") +
+            (data.closed && data.restarted ? "，WorkBuddy 已重启" : ""),
+        );
+        onOpenChange(false);
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -326,7 +336,7 @@ export function SessionCwdRepairDialog({
             <DirectoryInput
               value={oldCwd}
               onChange={setOldCwd}
-              placeholder="旧目录，如 D:/projects/old-app"
+              placeholder="旧目录，如 D:/projects/old-app 或 /Users/alice/project"
               ariaLabel="要查找的旧目录"
               available={available}
               disabled={loading || applying}
