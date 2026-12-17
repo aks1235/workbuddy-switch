@@ -39,28 +39,45 @@ export function smFolderLabel(cwd: string): string {
   return parts[parts.length - 1] || normalized;
 }
 
-/** 按工作目录分组，文件夹顺序跟会话一样按最近活动排。 */
+/** 空间会话的分组键：优先按数据库空间（与 WorkBuddy 侧栏一致），缺空间信息时回退 cwd。 */
+export function smGroupKey(session: Session): string {
+  if (!session.isPlayground && session.spaceId && session.spaceName) {
+    return `space:${session.spaceId}`;
+  }
+  return session.cwd.trim() || "__none__";
+}
+
+/** 按工作目录/所属空间分组，顺序跟会话一样按最近活动排。 */
 function groupByFolder(sessions: Session[]): SMFolderGroup[] {
   const groups = new Map<string, Session[]>();
+  const labels = new Map<string, string>();
   const order: string[] = [];
   for (const session of sessions) {
-    const key = session.cwd.trim() || "__none__";
+    const key = smGroupKey(session);
     let list = groups.get(key);
     if (!list) {
       list = [];
       groups.set(key, list);
+      labels.set(
+        key,
+        key === "__none__"
+          ? "未分组"
+          : key.startsWith("space:")
+            ? session.spaceName?.trim() || "未命名空间"
+            : smFolderLabel(session.cwd),
+      );
       order.push(key);
     }
     list.push(session);
   }
   return order.map((key) => ({
     key,
-    label: key === "__none__" ? "未分组" : smFolderLabel(key),
+    label: labels.get(key) ?? smFolderLabel(key),
     sessions: groups.get(key) ?? [],
   }));
 }
 
-/** 对齐 WorkBuddy 侧栏：任务（playground）平铺，空间按文件夹分组。 */
+/** 对齐 WorkBuddy 侧栏：任务（playground）平铺，空间按所属空间分组（旧数据回退目录）。 */
 function buildTree(sessions: Session[]): SMKindGroup[] {
   const tasks = sessions.filter((s) => s.isPlayground);
   const spaces = sessions.filter((s) => !s.isPlayground);

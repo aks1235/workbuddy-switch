@@ -31,6 +31,7 @@ use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -426,6 +427,51 @@ pub fn list_sessions_for_account(account: &Value) -> Value {
     })
 }
 
+/// 读取指定账号仍有效的数据库空间名（`spaces` 表，按 `user_id` 隔离）。
+///
+/// 会话管理页按 cwd 文件夹分组展示，`cwd` 末段与数据库空间名未必一致
+/// （例如空间名与主目录文件夹名不同）；这里提供真实空间名用于标注。
+/// 旧库缺表/缺列时返回空映射，不影响会话列表。
+fn load_active_space_names(conn: &Connection, uid: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    if !table_exists(conn, "spaces")
+        || !column_exists(conn, "spaces", "id")
+        || !column_exists(conn, "spaces", "name")
+        || !column_exists(conn, "spaces", "user_id")
+    {
+        return map;
+    }
+    let has_deleted_at = column_exists(conn, "spaces", "deleted_at");
+    let sql = if has_deleted_at {
+        "SELECT id, name FROM spaces \
+         WHERE user_id = ?1 AND (deleted_at IS NULL OR deleted_at < 0)"
+    } else {
+        "SELECT id, name FROM spaces WHERE user_id = ?1"
+    };
+    let Ok(mut stmt) = conn.prepare(sql) else {
+        return map;
+    };
+    let Ok(rows) = stmt.query_map([uid], |row| {
+        Ok((
+            row.get::<_, Option<String>>(0)?,
+            row.get::<_, Option<String>>(1)?,
+        ))
+    }) else {
+        return map;
+    };
+    for (id, name) in rows.flatten() {
+        let id = id.unwrap_or_default();
+        let id = id.trim();
+        let Some(name) = nonempty_text(name) else {
+            continue;
+        };
+        if !id.is_empty() {
+            map.insert(id.to_string(), name);
+        }
+    }
+    map
+}
+
 fn list_sessions_for_user_at(paths: &SessionPaths, uid: &str, with_cwd_status: bool) -> Value {
     let db = paths.workbuddy_db();
     if !db.is_file() {
@@ -443,6 +489,11 @@ fn list_sessions_for_user_at(paths: &SessionPaths, uid: &str, with_cwd_status: b
     let custom_expr = if has_custom { "custom_title" } else { "NULL" };
     let playground_expr = if has_playground { "is_playground" } else { "0" };
     let space_expr = if has_space_id { "space_id" } else { "NULL" };
+    let space_names = if has_space_id {
+        load_active_space_names(&conn, uid)
+    } else {
+        HashMap::new()
+    };
     let sql = format!(
         "SELECT id, cwd, title, {custom_expr}, updated_at, {playground_expr}, {space_expr} \
          FROM sessions WHERE user_id = ?1 AND deleted_at IS NULL ORDER BY updated_at DESC"
@@ -501,6 +552,12 @@ fn list_sessions_for_user_at(paths: &SessionPaths, uid: &str, with_cwd_status: b
                 "contentSize": content_size,
                 "isPlayground": is_playground,
             });
+            if let Some(sid) = space_id.as_deref().map(str::trim) {
+                if let Some(name) = space_names.get(sid) {
+                    item["spaceId"] = json!(sid);
+                    item["spaceName"] = json!(name);
+                }
+            }
             if let Some(status) = cwd_status {
                 item["cwdStatus"] = json!(status);
             }
@@ -6142,6 +6199,57 @@ mod tests {
         std::fs::remove_file(env.body_path("sess-1")).unwrap();
         let sessions = list_sessions_for_user_at(&env.paths(), "uid-a", false);
         assert_eq!(sessions[0]["hasHistory"], false);
+    }
+
+    #[test]
+    fn list_sessions_includes_only_owned_active_db_space_name() {
+        let env = ready_env("list-space-name");
+        {
+            let conn = Connection::open(env.paths.workbuddy_db()).unwrap();
+            conn.execute_batch(
+                "ALTER TABLE sessions ADD COLUMN space_id TEXT;
+                 CREATE TABLE spaces (
+                     id TEXT PRIMARY KEY,
+                     user_id TEXT NOT NULL,
+                     name TEXT,
+                     deleted_at INTEGER
+                 );
+                 CREATE TABLE space_folders (space_id TEXT, path TEXT, type TEXT);
+                 INSERT INTO spaces (id, user_id, name, deleted_at) VALUES
+                     ('sp-a', 'uid-a', '示例空间', -1),
+                     ('sp-dead', 'uid-a', '已删空间', 1797218597716),
+                     ('sp-b', 'uid-b', '其他账号空间', -1);
+                 UPDATE sessions SET space_id = 'sp-a' WHERE id = 'sess-1';
+                 INSERT INTO sessions (id, user_id, title, custom_title, cwd, created_at, updated_at, deleted_at, is_playground, space_id)
+                 VALUES
+                     ('sess-dead', 'uid-a', '已删空间会话', NULL, '/ws/a', 1000, 2000, NULL, 0, 'sp-dead'),
+                     ('sess-other', 'uid-a', '跨账号空间会话', NULL, '/ws/a', 1000, 2000, NULL, 0, 'sp-b');",
+            )
+            .unwrap();
+        }
+        let sessions = list_sessions_for_user_at(&env.paths(), "uid-a", false);
+        let find = |id: &str| {
+            sessions
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["id"] == id)
+                .unwrap()
+                .clone()
+        };
+        // 分组优先用数据库空间（名称与 cwd 末段可不同），同时保留空间 id 作稳定分组键。
+        assert_eq!(find("sess-1")["spaceId"], "sp-a");
+        assert_eq!(find("sess-1")["spaceName"], "示例空间");
+        assert!(
+            find("sess-dead").get("spaceName").is_none()
+                && find("sess-dead").get("spaceId").is_none(),
+            "已软删空间不应再展示空间名"
+        );
+        assert!(
+            find("sess-other").get("spaceName").is_none()
+                && find("sess-other").get("spaceId").is_none(),
+            "不得把其他账号的空间名泄露给当前账号"
+        );
     }
 
     #[test]

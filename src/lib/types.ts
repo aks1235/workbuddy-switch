@@ -115,6 +115,9 @@ export interface Session {
   contentSize?: number;
   /** WorkBuddy playground（侧栏「任务」）；缺省视为空间会话。 */
   isPlayground?: boolean;
+  /** 所属数据库空间（`spaces` 表，仅当前账号的活跃空间）；缺省不展示。 */
+  spaceId?: string | null;
+  spaceName?: string | null;
   /** 仅账号会话接口（会话管理页）返回；缺省按 normal 处理。 */
   cwdStatus?: SessionCwdStatus;
 }

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Folder, Loader2, MessagesSquare, RefreshCw, Search, Sparkle } from "lucide-react";
 
 import { SessionCwdRepairDialog } from "@/components/session-cwd-repair-dialog";
-import { SessionManagerTree, smFolderLabel } from "@/components/session-manager-tree";
+import { SessionManagerTree, smFolderLabel, smGroupKey } from "@/components/session-manager-tree";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -123,7 +123,8 @@ export default function SessionManagerPage() {
     return sessions.filter(
       (session) =>
         session.title.toLowerCase().includes(text) ||
-        session.cwd.toLowerCase().includes(text),
+        session.cwd.toLowerCase().includes(text) ||
+        (session.spaceName ?? "").toLowerCase().includes(text),
     );
   }, [sessions, keyword]);
 
@@ -153,14 +154,14 @@ export default function SessionManagerPage() {
     if (!expandedBeforeSearch.current) {
       expandedBeforeSearch.current = new Set(expanded);
     }
-    // 文件夹 key 与 SessionManagerTree.groupByFolder 一致：cwd（trim）或 "__none__"。
+    // 分组键与 SessionManagerTree.smGroupKey 一致：优先数据库空间，否则 cwd 或 "__none__"。
     const needed = new Set<string>();
     for (const session of filtered) {
       if (session.isPlayground) {
         needed.add("task");
       } else {
         needed.add("space");
-        needed.add(session.cwd.trim() || "__none__");
+        needed.add(smGroupKey(session));
       }
     }
     setExpanded((prev) => {
@@ -271,7 +272,7 @@ export default function SessionManagerPage() {
             <Input
               value={keyword}
               onChange={(event) => setKeyword(event.target.value)}
-              placeholder="搜索会话标题或目录"
+              placeholder="搜索会话标题、空间或目录"
               aria-label="搜索会话"
               className="h-9 pl-8 text-sm"
             />
@@ -311,15 +312,16 @@ export default function SessionManagerPage() {
             renderTrailing={(session) =>
               session.isPlayground ? (
                 <span className="text-xs text-muted-foreground">任务</span>
-              ) : session.cwd.trim() ? (
-                <span
-                  className="max-w-[220px] truncate text-xs text-muted-foreground"
-                  title={session.cwd}
-                >
-                  {smFolderLabel(session.cwd)}
-                </span>
               ) : (
-                <span className="text-xs text-muted-foreground">未关联目录</span>
+                <span className="flex max-w-[220px] shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
+                  {session.cwd.trim() ? (
+                    <span className="truncate" title={session.cwd}>
+                      {smFolderLabel(session.cwd)}
+                    </span>
+                  ) : (
+                    <span>未关联目录</span>
+                  )}
+                </span>
               )
             }
             className="max-h-[min(36rem,65vh)] overflow-y-auto pr-1"
