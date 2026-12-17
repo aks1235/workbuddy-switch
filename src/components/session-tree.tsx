@@ -2,11 +2,12 @@ import type { ReactNode } from "react";
 import { ChevronDown, ChevronRight, Folder } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
+import { cwdFolderLabel, sessionGroupKey, sessionGroupLabel } from "@/lib/session-grouping";
 import type { Session } from "@/lib/types";
 
 /**
- * WorkBuddy 会话树（切号弹窗与「会话管理」页共用）：
- * 任务（playground）平铺，空间按文件夹（cwd 最后一段）分组，头部三态勾选。
+ * WorkBuddy 会话树（切号弹窗与「新增关联会话」共用）：
+ * 任务（playground）平铺，空间按所属数据库空间分组（缺空间信息回退 cwd 文件夹），头部三态勾选。
  *
  * 只负责展示与收集：勾选集合与展开集合都由调用方持有（与切号弹窗的既有契约一致）。
  */
@@ -90,31 +91,24 @@ export function SessionPickRow({
 
 /** WorkBuddy 侧栏文件夹名：cwd 最后一段。 */
 export function sessionFolderLabel(cwd: string): string {
-  const normalized = cwd.trim().replace(/[\\/]+$/, "");
-  if (!normalized) return "未分组";
-  const parts = normalized.split(/[\\/]/);
-  return parts[parts.length - 1] || normalized;
+  return cwdFolderLabel(cwd);
 }
 
-/** 按工作目录分组，文件夹顺序跟会话一样按最近活动排。 */
+/** 空间会话分组：与 WorkBuddy 侧栏及会话管理页一致，优先数据库空间，缺空间信息时回退 cwd。 */
 export function groupSessionsByFolder(sessions: Session[]): FolderGroup[] {
-  const groups = new Map<string, Session[]>();
-  const order: string[] = [];
+  const groups = new Map<string, FolderGroup>();
+  const ordered: FolderGroup[] = [];
   for (const session of sessions) {
-    const key = session.cwd.trim() || "__none__";
-    let list = groups.get(key);
-    if (!list) {
-      list = [];
-      groups.set(key, list);
-      order.push(key);
+    const key = sessionGroupKey(session);
+    let group = groups.get(key);
+    if (!group) {
+      group = { key, label: sessionGroupLabel(session, key), sessions: [] };
+      groups.set(key, group);
+      ordered.push(group);
     }
-    list.push(session);
+    group.sessions.push(session);
   }
-  return order.map((key) => ({
-    key,
-    label: key === "__none__" ? "未分组" : sessionFolderLabel(key),
-    sessions: groups.get(key) ?? [],
-  }));
+  return ordered;
 }
 
 /** 对齐 WorkBuddy 侧栏：任务（playground）平铺，空间按文件夹分组。 */

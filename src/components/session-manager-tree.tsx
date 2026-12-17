@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 import { ChevronDown, ChevronRight, Folder } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
+import { cwdFolderLabel, sessionGroupKey, sessionGroupLabel } from "@/lib/session-grouping";
 import type { Session } from "@/lib/types";
 
 /**
@@ -33,48 +34,29 @@ export function smContentSizeLabel(bytes: number | undefined): string {
 
 /** WorkBuddy 侧栏文件夹名：cwd 最后一段。 */
 export function smFolderLabel(cwd: string): string {
-  const normalized = cwd.trim().replace(/[\\/]+$/, "");
-  if (!normalized) return "未分组";
-  const parts = normalized.split(/[\\/]/);
-  return parts[parts.length - 1] || normalized;
+  return cwdFolderLabel(cwd);
 }
 
-/** 空间会话的分组键：优先按数据库空间（与 WorkBuddy 侧栏一致），缺空间信息时回退 cwd。 */
+/** 空间会话的分组键：优先按数据库空间（与 WorkBuddy 侧栏一致），缺空间信息时回退规范化 cwd。 */
 export function smGroupKey(session: Session): string {
-  if (!session.isPlayground && session.spaceId && session.spaceName) {
-    return `space:${session.spaceId}`;
-  }
-  return session.cwd.trim() || "__none__";
+  return sessionGroupKey(session);
 }
 
 /** 按工作目录/所属空间分组，顺序跟会话一样按最近活动排。 */
 function groupByFolder(sessions: Session[]): SMFolderGroup[] {
-  const groups = new Map<string, Session[]>();
-  const labels = new Map<string, string>();
-  const order: string[] = [];
+  const groups = new Map<string, SMFolderGroup>();
+  const ordered: SMFolderGroup[] = [];
   for (const session of sessions) {
     const key = smGroupKey(session);
-    let list = groups.get(key);
-    if (!list) {
-      list = [];
-      groups.set(key, list);
-      labels.set(
-        key,
-        key === "__none__"
-          ? "未分组"
-          : key.startsWith("space:")
-            ? session.spaceName?.trim() || "未命名空间"
-            : smFolderLabel(session.cwd),
-      );
-      order.push(key);
+    let group = groups.get(key);
+    if (!group) {
+      group = { key, label: sessionGroupLabel(session, key), sessions: [] };
+      groups.set(key, group);
+      ordered.push(group);
     }
-    list.push(session);
+    group.sessions.push(session);
   }
-  return order.map((key) => ({
-    key,
-    label: labels.get(key) ?? smFolderLabel(key),
-    sessions: groups.get(key) ?? [],
-  }));
+  return ordered;
 }
 
 /** 对齐 WorkBuddy 侧栏：任务（playground）平铺，空间按所属空间分组（旧数据回退目录）。 */

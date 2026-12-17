@@ -35,18 +35,38 @@ describe("SessionManagerTree 空间分组", () => {
 
   it("缺空间信息时回退 cwd 目录分组", () => {
     const s = session();
-    expect(smGroupKey(s)).toBe("D:\\projects\\demo-app");
+    expect(smGroupKey(s)).toBe("D:/projects/demo-app");
     const html = renderToStaticMarkup(
       createElement(SessionManagerTree, {
         sessions: [s],
-        expanded: new Set([
-          "task",
-          "space",
-          "D:\\projects\\demo-app",
-        ]),
+        expanded: new Set(["task", "space", "D:/projects/demo-app"]),
         onToggleExpanded: () => {},
       }),
     );
     expect(html).toContain("折叠文件夹 demo-app");
+  });
+
+  it("同空间的多条会话即使 cwd 分隔符不同也归为一组", () => {
+    const a = session({
+      id: "s1",
+      cwd: "D:\\projects\\demo-app",
+      spaceId: "sp-demo",
+      spaceName: "示例空间",
+    });
+    const b = session({
+      id: "s2",
+      cwd: "D:/projects/demo-app/",
+      spaceId: "sp-demo",
+      spaceName: "示例空间",
+    });
+    expect(smGroupKey(a)).toBe(smGroupKey(b));
+    const html = renderToStaticMarkup(
+      createElement(SessionManagerTree, {
+        sessions: [a, b],
+        expanded: new Set(["task", "space", "space:sp-demo"]),
+        onToggleExpanded: () => {},
+      }),
+    );
+    expect(html.match(/折叠文件夹 示例空间/g)).toHaveLength(1);
   });
 });
