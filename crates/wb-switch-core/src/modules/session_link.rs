@@ -139,6 +139,32 @@ pub fn normalize_jsonl(text: &str, own_session_id: &str) -> Result<NormalizedCon
     if own_session_id.is_empty() {
         return Err("缺少会话 id，无法读取内容".to_string());
     }
+    normalize_jsonl_with_session_ids(text, &[own_session_id])
+}
+
+/// 逐行校验 JSONL 完整性，并把给定会话 id 全部归一为同一标记。
+///
+/// 单边读取（复制、恢复核验）只传本副本自己的 id，等价于 [`normalize_jsonl`]；
+/// 同一关联对的判定必须同时传入双方成员的 id：同一逻辑会话在两个账号上的副本互换了
+/// sessionId，正文里对任一方 id 的历史引用都不构成内容差异。
+///
+/// 写入侧（复制/同步）生成的目标正文已把来源 id 全部替换为目标 id，只含目标 id，
+/// 因此双方 id 归一与「只归一目标 id」在写入侧结果一致，既有配对基线继续有效。
+pub fn normalize_jsonl_with_session_ids(
+    text: &str,
+    session_ids: &[&str],
+) -> Result<NormalizedContent, String> {
+    // 去重并忽略空白 id；长 id 先替换，让结果与调用方传入顺序无关。
+    let mut ids: Vec<&str> = session_ids
+        .iter()
+        .map(|id| id.trim())
+        .filter(|id| !id.is_empty())
+        .collect();
+    if ids.is_empty() {
+        return Err("缺少会话 id，无法读取内容".to_string());
+    }
+    ids.sort_unstable_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
+    ids.dedup();
     if text.trim().is_empty() {
         return Err("内容为空".to_string());
     }
@@ -157,9 +183,11 @@ pub fn normalize_jsonl(text: &str, own_session_id: &str) -> Result<NormalizedCon
         }
         serde_json::from_str::<serde_json::Value>(line)
             .map_err(|_| format!("第 {} 行的格式无法识别，内容可能不完整", index + 1))?;
-        line_digests.push(line_digest_of(
-            &line.replace(own_session_id, SESSION_ID_MARKER),
-        ));
+        let mut normalized_line = line.to_string();
+        for id in &ids {
+            normalized_line = normalized_line.replace(id, SESSION_ID_MARKER);
+        }
+        line_digests.push(line_digest_of(&normalized_line));
     }
     let total_digest = total_digest_of(&line_digests);
     Ok(NormalizedContent {
@@ -171,6 +199,16 @@ pub fn normalize_jsonl(text: &str, own_session_id: &str) -> Result<NormalizedCon
 
 /// 读取正文快照并做完整性校验；读取期间文件被改动时判定为不可验证。
 pub fn read_content_snapshot(path: &Path, own_session_id: &str) -> ContentState {
+    read_content_snapshot_with_session_ids(path, &[own_session_id])
+}
+
+/// 读取正文快照并按给定会话 id 集合归一；其余语义与 [`read_content_snapshot`] 一致。
+///
+/// 同一关联对的判定传入双方成员的 id，见 [`normalize_jsonl_with_session_ids`]。
+pub fn read_content_snapshot_with_session_ids(
+    path: &Path,
+    session_ids: &[&str],
+) -> ContentState {
     let before = match std::fs::metadata(path) {
         Ok(meta) => meta,
         Err(error) if error.kind() == ErrorKind::NotFound => return ContentState::Missing,
@@ -194,7 +232,7 @@ pub fn read_content_snapshot(path: &Path, own_session_id: &str) -> ContentState 
         Err(_) => return ContentState::Unavailable("内容格式异常，无法读取".to_string()),
     };
     let full_digest = full_digest_of(text.as_bytes());
-    match normalize_jsonl(&text, own_session_id) {
+    match normalize_jsonl_with_session_ids(&text, session_ids) {
         Ok(normalized) => ContentState::Ready(ContentSnapshot {
             text,
             full_digest,
@@ -1789,6 +1827,67 @@ mod tests {
         let original = normalize_jsonl(&original, own).unwrap();
         assert_eq!(copy.total_digest, original.total_digest);
         assert_eq!(copy.line_digests, original.line_digests);
+    }
+
+    /// 同一关联对：双方 id 归一为同一标记后原文与副本一致，与写入侧基线口径兼容。
+    #[test]
+    fn pair_normalization_makes_copy_and_original_identical() {
+        let a = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let b = "11111111-2222-3333-4444-555555555555";
+        let other = "99999999-8888-7777-6666-555555555555";
+        // 原文含自己 id 与对端 id 的历史引用，以及第三方会话 id。
+        let original = format!(
+            "{}\n{}\n",
+            format_args!(r#"{{"sessionId":"{a}","text":"hi"}}"#),
+            format_args!(r#"{{"sessionId":"{a}","refs":["{b}","{other}"]}}"#)
+        );
+        // 副本：来源 id 全部替换为目标 id。
+        let copy = original.replace(a, b);
+
+        let original_pair = normalize_jsonl_with_session_ids(&original, &[a, b]).unwrap();
+        let copy_pair = normalize_jsonl_with_session_ids(&copy, &[b, a]).unwrap();
+        assert_eq!(original_pair, copy_pair, "双方 id 都应归一为同一标记");
+        // 写入侧只含目标 id，按单 id 归一的基线口径与对端归一结果一致。
+        let baseline_normalized = normalize_jsonl(&copy, b).unwrap();
+        assert_eq!(
+            baseline_normalized.line_digests,
+            original_pair.line_digests
+        );
+        let ready = |text: &str, normalized: &NormalizedContent| {
+            ContentState::Ready(ContentSnapshot {
+                text: text.to_string(),
+                full_digest: full_digest_of(text.as_bytes()),
+                normalized: normalized.clone(),
+            })
+        };
+        let baseline = BaselineState::Ready(BaselineRecord {
+            version: BASELINE_VERSION,
+            baseline_ref: "base-pair".to_string(),
+            normalization_version: NORMALIZATION_VERSION,
+            created_at: 1,
+            record_count: baseline_normalized.record_count,
+            total_digest: baseline_normalized.total_digest.clone(),
+            line_digests: baseline_normalized.line_digests.clone(),
+        });
+        assert_eq!(
+            decide_sync(
+                &ready(&original, &original_pair),
+                &ready(&copy, &copy_pair),
+                &baseline,
+            )
+            .verdict,
+            SyncVerdict::Identical
+        );
+
+        // 第三方 id 不属于该关联对，仍保留并参与摘要。
+        let third_changed = original.replace(other, "99999999-8888-7777-6666-000000000000");
+        let third_pair = normalize_jsonl_with_session_ids(&third_changed, &[a, b]).unwrap();
+        assert_ne!(third_pair.total_digest, original_pair.total_digest);
+        // 不带对端 id 时保持单 id 语义：原文与副本仍会产生差异。
+        assert_ne!(
+            normalize_jsonl(&original, a).unwrap().total_digest,
+            normalize_jsonl(&copy, b).unwrap().total_digest,
+        );
     }
 
     /// 顺序与重复次数参与摘要，不能按 id 去重。

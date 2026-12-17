@@ -1391,6 +1391,35 @@ fn ide_flavor(variant: WbVariant) -> codebuddy_ide_session::IdeFlavor {
     }
 }
 
+/// 同一关联对判定用的正文状态：WorkBuddy 侧把双方成员 sessionId 都归一为同一标记。
+///
+/// 同一逻辑会话在两边的副本互换 sessionId，历史正文里对任一方 id 的引用不构成内容
+/// 差异；其它客户端沿用各自的归一化口径，不在这里改写。
+fn pair_content_state(
+    client: SessionClient,
+    content: &ContentState,
+    own_session_id: &str,
+    peer_session_id: &str,
+) -> ContentState {
+    if client != SessionClient::Workbuddy || own_session_id == peer_session_id {
+        return content.clone();
+    }
+    let ContentState::Ready(snapshot) = content else {
+        return content.clone();
+    };
+    match session_link::normalize_jsonl_with_session_ids(
+        &snapshot.text,
+        &[own_session_id, peer_session_id],
+    ) {
+        Ok(normalized) => ContentState::Ready(session_link::ContentSnapshot {
+            text: snapshot.text.clone(),
+            full_digest: snapshot.full_digest.clone(),
+            normalized,
+        }),
+        Err(reason) => ContentState::Unavailable(reason),
+    }
+}
+
 fn group_payload(
     client: SessionClient,
     scope: Option<WbVariant>,
@@ -1459,13 +1488,25 @@ fn group_payload(
             }
             let source = &views[source_index];
             let target = &views[target_index];
+            let source_content = pair_content_state(
+                client,
+                &source.content,
+                &source.member.session_id,
+                &target.member.session_id,
+            );
+            let target_content = pair_content_state(
+                client,
+                &target.content,
+                &target.member.session_id,
+                &source.member.session_id,
+            );
             let baseline = session_link::load_pair_baseline(
                 paths,
                 group,
                 &source.member.member_id,
                 &target.member.member_id,
             );
-            let decision = session_link::decide_sync(&source.content, &target.content, &baseline);
+            let decision = session_link::decide_sync(&source_content, &target_content, &baseline);
             matrix.insert(
                 (source_index, target_index),
                 (decision.verdict, decision.reason),
@@ -2148,6 +2189,50 @@ mod tests {
         // 会话组统一入口只提交正文模式：只同步归档由切号预览的 archiveAction 表达，
         // 不在统一入口的模式白名单里，也不影响它对 ahead 的 unifyOverwrite 改写。
         assert!(parse_selection("group", "token", "statusOnly").is_err());
+    }
+
+    /// 同一关联对的判定把双方 sessionId 都归一：副本与原文一致；其它客户端不改写。
+    #[test]
+    fn pair_content_state_normalizes_both_session_ids_for_workbuddy() {
+        let a = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let b = "11111111-2222-3333-4444-555555555555";
+        let original = format!(
+            "{}\n{}\n",
+            format_args!(r#"{{"sessionId":"{a}","text":"hi"}}"#),
+            format_args!(r#"{{"sessionId":"{a}","refs":["{b}"]}}"#)
+        );
+        let copy = original.replace(a, b);
+        let snapshot = |text: &str, own: &str| {
+            ContentState::Ready(ContentSnapshot {
+                full_digest: full_digest_of(text.as_bytes()),
+                normalized: normalize_jsonl(text, own).unwrap(),
+                text: text.to_string(),
+            })
+        };
+        let source = snapshot(&original, a);
+        let target = snapshot(&copy, b);
+
+        let source_aligned = pair_content_state(SessionClient::Workbuddy, &source, a, b);
+        let target_aligned = pair_content_state(SessionClient::Workbuddy, &target, b, a);
+        let (ContentState::Ready(source_ready), ContentState::Ready(target_ready)) =
+            (&source_aligned, &target_aligned)
+        else {
+            panic!("对齐后的内容必须可验证");
+        };
+        assert_eq!(
+            source_ready.normalized.line_digests,
+            target_ready.normalized.line_digests
+        );
+        assert_eq!(
+            source_ready.normalized.total_digest,
+            target_ready.normalized.total_digest
+        );
+
+        // 其它客户端沿用各自归一化口径，不改写。
+        assert_eq!(
+            pair_content_state(SessionClient::VscodeExt, &source, a, b),
+            source
+        );
     }
 
     fn member_view(

@@ -1767,6 +1767,25 @@ pub(crate) fn member_content_state(paths: &SessionPaths, session_id: &str) -> Co
     }
 }
 
+/// 同一关联对判定用的成员正文状态：双方成员的 sessionId 都归一为同一标记。
+///
+/// 同一逻辑会话在两个账号上的副本互换 sessionId，历史正文里对任一方 id 的引用
+/// 不构成内容差异；写入侧生成的副本不含来源 id，基线口径不变（见
+/// `session_link::normalize_jsonl_with_session_ids`）。
+pub(crate) fn member_pair_content_state(
+    paths: &SessionPaths,
+    session_id: &str,
+    peer_session_id: &str,
+) -> ContentState {
+    match find_project_jsonl(paths, session_id) {
+        Some(path) => session_link::read_content_snapshot_with_session_ids(
+            &path,
+            &[session_id, peer_session_id],
+        ),
+        None => ContentState::Missing,
+    }
+}
+
 /// 内容快照里的记录数（不可验证时为 0，仅用于展示）。
 fn record_count_of(content: &ContentState) -> usize {
     match content {
@@ -2198,8 +2217,16 @@ fn preview_group_item(
         &source_member.member_id,
         &target_member.member_id,
     );
-    let source_content = member_content_state(&source_paths, &source_member.session_id);
-    let target_content = member_content_state(&target_paths, &target_member.session_id);
+    let source_content = member_pair_content_state(
+        &source_paths,
+        &source_member.session_id,
+        &target_member.session_id,
+    );
+    let target_content = member_pair_content_state(
+        &target_paths,
+        &target_member.session_id,
+        &source_member.session_id,
+    );
     let rows_match = member_row_owned_by(&source_paths, source_member)
         && member_row_owned_by(&target_paths, target_member);
     let decision = if rows_match {
@@ -2391,8 +2418,18 @@ fn plan_sync_selection(
         return skip("会话记录缺失或归属异常，检查结果已失效".to_string());
     }
     // 重新加载正文、基线与判定，再与凭据逐项核对；任一变化都跳过（含显式覆盖）。
-    let source_content = member_content_state(source_paths, &source_member.session_id);
-    let target_content = member_content_state(paths, &target_member.session_id);
+    // 判定用双方成员 id 都归一的正文口径：历史正文里对另一方 sessionId 的引用
+    // 不构成内容差异（与预览同口径，基线口径不变）。
+    let source_content = member_pair_content_state(
+        source_paths,
+        &source_member.session_id,
+        &target_member.session_id,
+    );
+    let target_content = member_pair_content_state(
+        paths,
+        &target_member.session_id,
+        &source_member.session_id,
+    );
     let baseline = session_link::load_pair_baseline(
         paths,
         group,
@@ -7653,8 +7690,16 @@ mod tests {
         let paths = env.paths();
         let source_member = session_link::active_member_for(group, "uid-a").unwrap();
         let target_member = session_link::active_member_for(group, "uid-b").unwrap();
-        let source_content = member_content_state(&paths, &source_member.session_id);
-        let target_content = member_content_state(&paths, &target_member.session_id);
+        let source_content = member_pair_content_state(
+            &paths,
+            &source_member.session_id,
+            &target_member.session_id,
+        );
+        let target_content = member_pair_content_state(
+            &paths,
+            &target_member.session_id,
+            &source_member.session_id,
+        );
         let baseline = session_link::load_pair_baseline(
             &paths,
             group,
@@ -8420,8 +8465,16 @@ mod tests {
             .unwrap();
         let source_member = session_link::active_member_for(g, "uid-a").unwrap();
         let target_member = session_link::active_member_for(g, "uid-b").unwrap();
-        let source_content = member_content_state(&paths, &source_member.session_id);
-        let target_content = member_content_state(&paths, &target_member.session_id);
+        let source_content = member_pair_content_state(
+            &paths,
+            &source_member.session_id,
+            &target_member.session_id,
+        );
+        let target_content = member_pair_content_state(
+            &paths,
+            &target_member.session_id,
+            &source_member.session_id,
+        );
         let baseline = session_link::load_pair_baseline(
             &paths,
             g,
@@ -9145,8 +9198,16 @@ mod tests {
             .find(|member| member.uid == "uid-b")
             .unwrap()
             .clone();
-        let source_content = member_content_state(&env.paths(), &source_member.session_id);
-        let target_content = member_content_state(&env.paths(), &target_member.session_id);
+        let source_content = member_pair_content_state(
+            &env.paths(),
+            &source_member.session_id,
+            &target_member.session_id,
+        );
+        let target_content = member_pair_content_state(
+            &env.paths(),
+            &target_member.session_id,
+            &source_member.session_id,
+        );
         let baseline = session_link::load_pair_baseline(
             &env.paths(),
             &store.groups[0],
