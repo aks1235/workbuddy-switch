@@ -324,6 +324,9 @@ pub fn run() {
         {
             // 应用退出前落盘主窗口几何状态（托盘退出走 app.exit，窗口此后不再可查询）。
             if matches!(event, tauri::RunEvent::Exit) {
+                // 主动结束随包分发的 Agent Companion 运行时（各平台一致：正常退出也
+                // 不让它滞留，避免退出后立刻手动运行安装包/卸载程序时文件被占用）。
+                crate::companion::stop_runtime();
                 window_state::save_now(app_handle);
             }
             // 点击 Dock / Finder 再次激活已运行实例：窗口已隐藏到托盘时显示主窗口。

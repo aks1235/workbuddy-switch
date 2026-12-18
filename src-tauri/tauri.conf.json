@@ -44,7 +44,12 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "externalBin": ["binaries/agent-studio-runtime"]
+    "externalBin": ["binaries/agent-studio-runtime"],
+    "windows": {
+      "nsis": {
+        "installerHooks": "./nsis/installer-hooks.nsh"
+      }
+    }
   },
   "plugins": {
     "updater": {

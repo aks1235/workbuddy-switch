@@ -383,7 +383,15 @@ pub async fn restart<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     eprintln!("[更新] 开始安装 v{version}");
     // 安装会解压整包并替换应用（macOS 未授权时经 AppleScript 在主线程弹授权框），
     // 放 blocking 线程，避免占住 async worker。
-    let installed = tauri::async_runtime::spawn_blocking(move || update.install(bytes)).await;
+    let installed = tauri::async_runtime::spawn_blocking(move || {
+        // 更新安装会替换安装目录：先结束从本安装目录拉起的 Agent Companion 运行时。
+        // 更新器安装后走 std::process::exit，不会触发 Tauri 退出清理；Windows 上残留
+        // 进程会锁住 agent-studio-runtime.exe 导致安装器提示占用，macOS / Linux 上
+        // 残留旧运行时则会被更新后的新应用继续复用。
+        crate::companion::stop_runtime();
+        update.install(bytes)
+    })
+    .await;
     match installed {
         Ok(Ok(())) => match crate::commands::relaunch_app_inner(app) {
             // macOS / Linux：安装已完成，由本进程拉起新版本。Windows 侧安装器会先让
