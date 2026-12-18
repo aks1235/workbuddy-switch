@@ -246,6 +246,10 @@ pub async fn oauth_poll(login_id: &str) -> Value {
         "auth_raw": data,
         "profile_raw": acc_data,
         "createdAt": now_ms(),
+        // 扫码得到的是全新会话凭据：记录签发时间并告知采集合并丢弃旧 WorkBuddy
+        // 登录态快照（否则旧快照会被误判为比新凭据新，切号时又写回旧链）。
+        "refreshedAt": now_ms(),
+        "relogin": true,
     });
 
     let account = match account::save_collected_account(account) {

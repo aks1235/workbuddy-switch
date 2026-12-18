@@ -232,6 +232,14 @@ fn identity_email(account: &Value) -> Option<String> {
 /// 非空 UID 始终优先；仅当新账号没有 UID 时，才使用真实邮箱兜底。
 /// 命中已有身份时保留本地 id，避免调用方持有的账号引用失效。
 pub fn upsert_collected_account(accounts: &mut Vec<Value>, mut collected: Value) -> Value {
+    // OAuth 扫码重新登录：新凭据属于全新会话链，旧的 WorkBuddy 登录态快照属于旧链，
+    // 不得继承（否则切号/刷新时会用旧快照盖过刚扫码得到的凭据）。标记本身不落盘。
+    let fresh_login = collected.get("relogin").and_then(Value::as_bool) == Some(true);
+    if fresh_login {
+        if let Some(obj) = collected.as_object_mut() {
+            obj.remove("relogin");
+        }
+    }
     let collected_uid = get_str(&collected, "uid");
     let collected_email = identity_email(&collected);
     let matches_identity = |existing: &Value| {
@@ -277,7 +285,11 @@ pub fn upsert_collected_account(accounts: &mut Vec<Value>, mut collected: Value)
             }
         }
         // 本地展示字段（备注 / 显示选择）与官方登录态快照不来自官方采集：采集结果缺失时保留已有值。
+        // 重新扫码登录时旧快照发布自旧会话链，必须丢弃而不是保留。
         for key in ["note", "displayField", "workbuddy_auth"] {
+            if fresh_login && key == "workbuddy_auth" {
+                continue;
+            }
             if collected.get(key).is_none() {
                 if let Some(v) = existing.get(key) {
                     collected[key] = v.clone();
@@ -1247,6 +1259,52 @@ mod tests {
         assert_eq!(saved["note"], "工作号");
         assert_eq!(saved["displayField"], "note");
         assert_eq!(saved["nickname"], "小明（官方更新）");
+    }
+
+    /// 回归：扫码重新登录得到全新凭据，必须丢弃旧 WorkBuddy 登录态快照，
+    /// 否则旧快照会被判为比新凭据更新，切号时又写回旧会话链导致吊销。
+    #[test]
+    fn relogin_upsert_drops_stale_workbuddy_snapshot_and_records_refreshed_at() {
+        let mut existing = account("a-1", Some("uid-1"), "小明", None);
+        existing["createdAt"] = json!(100);
+        existing["needs_relogin"] = json!(true);
+        existing["needs_relogin_reason"] = json!("刷新失败");
+        existing["workbuddy_auth"] = json!({
+            "account": {"uid": "uid-1"},
+            "auth": {
+                "accessToken": "old-at",
+                "refreshToken": "old-rt",
+                "lastRefreshTime": 500
+            }
+        });
+        let mut accounts = vec![existing];
+
+        let mut collected = account("new-id", Some("uid-1"), "小明", None);
+        collected["access_token"] = json!("fresh-at");
+        collected["refresh_token"] = json!("fresh-rt");
+        collected["refreshedAt"] = json!(900);
+        collected["relogin"] = json!(true);
+        let saved = upsert_collected_account(&mut accounts, collected);
+
+        assert!(
+            saved.get("workbuddy_auth").is_none(),
+            "重新登录后旧快照必须清除，避免切号时恢复旧链"
+        );
+        assert_eq!(saved["refreshedAt"], 900);
+        assert_eq!(saved["access_token"], "fresh-at");
+        assert_eq!(saved["refresh_token"], "fresh-rt");
+        assert_eq!(saved["createdAt"], 100, "本地创建时间保留");
+        assert!(saved.get("needs_relogin").is_none(), "重登清掉旧失效标记");
+        assert!(saved.get("relogin").is_none(), "内部标记不得落盘");
+        assert_eq!(accounts.len(), 1);
+
+        // 非扫码路径（本地采集导入）仍保留既有快照，不误删。
+        let mut existing = account("a-2", Some("uid-2"), "小红", None);
+        existing["workbuddy_auth"] = json!({"account": {"uid": "uid-2"}});
+        let mut accounts = vec![existing];
+        let collected = account("a-2", Some("uid-2"), "小红", None);
+        let saved = upsert_collected_account(&mut accounts, collected);
+        assert!(saved.get("workbuddy_auth").is_some());
     }
 
     /// token 刷新路径（upsert_account_in）保留本地展示字段。
