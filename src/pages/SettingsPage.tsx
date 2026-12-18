@@ -83,7 +83,7 @@ function SettingsGroup({ id, title, children }: SettingsGroupProps) {
   return (
     <section className="min-w-0 space-y-2.5" aria-labelledby={id}>
       <div className="px-1">
-        <h2 id={id} className="text-[13px] font-medium leading-5">
+        <h2 id={id} className="text-sm font-semibold leading-5">
           {title}
         </h2>
       </div>
@@ -126,14 +126,14 @@ function SettingsFieldRow({
     <SettingsRow className={cn("flex-col items-stretch gap-2 sm:flex-row sm:items-center", className)}>
       <div className="min-w-0 flex-1">
         {htmlFor ? (
-          <Label htmlFor={htmlFor} className="text-[13px] leading-4">
+          <Label htmlFor={htmlFor} className="text-sm leading-5">
             {label}
           </Label>
         ) : (
-          <div className="text-[13px] font-medium leading-4">{label}</div>
+          <div className="text-sm font-medium leading-5">{label}</div>
         )}
         {description && (
-          <p className="mt-0.5 text-xs leading-4 text-muted-foreground/75">{description}</p>
+          <p className="mt-0.5 text-xs leading-5 text-muted-foreground">{description}</p>
         )}
       </div>
       <div className="flex min-w-0 w-full shrink-0 justify-end sm:w-auto">
@@ -183,9 +183,9 @@ function AccordionSettingsRow({
       >
         <AccordionTrigger chevron={!actions} className="min-w-0 flex-1 gap-0 py-0">
           <div className="min-w-0 flex-1">
-            <div className="text-[13px] font-medium leading-4">{label}</div>
+            <div className="text-sm font-medium leading-5">{label}</div>
             {description && (
-              <p className="mt-0.5 text-xs leading-4 text-muted-foreground/75">{description}</p>
+              <p className="mt-0.5 text-xs leading-5 text-muted-foreground">{description}</p>
             )}
           </div>
           {actions && (
