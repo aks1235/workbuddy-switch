@@ -56,6 +56,7 @@ pub fn setup(app: &mut tauri::App) -> tauri::Result<()> {
         })
         .on_menu_event(|app, event| match event.id().as_ref() {
             "open-main-window" => show_main_window(app),
+            "reset-main-window" => reset_main_window(app),
             "open-github" => open_github(app),
             "checkin-all" => start_checkin_all(app),
             "check-update" => start_update_check(app),
@@ -79,6 +80,7 @@ pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
     if window.label() != MAIN_WINDOW_LABEL {
         return;
     }
+    crate::window_state::on_window_event(window, event);
     if let WindowEvent::CloseRequested { api, .. } = event {
         api.prevent_close();
         let _ = window.hide();
@@ -191,8 +193,15 @@ fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
+        crate::window_state::apply_pending_maximize(&window);
     }
     emit_main_window_visible(app, true);
+}
+
+/// 托盘「恢复默认窗口」：恢复默认尺寸并在主显示器居中，随后显示主窗口。
+fn reset_main_window<R: Runtime>(app: &AppHandle<R>) {
+    crate::window_state::reset_to_default(app);
+    show_main_window(app);
 }
 
 #[cfg_attr(
@@ -317,6 +326,8 @@ fn toggle_lightweight<R: Runtime>(app: &AppHandle<R>) {
 
 fn enter_lightweight<R: Runtime>(app: &AppHandle<R>) {
     if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        // 窗口销毁前保存当前几何状态，重建时按它恢复。
+        crate::window_state::save_now(app);
         if window.destroy().is_err() {
             // CheckMenuItem may have already toggled visually; restore it.
             refresh_tray_menu(app);
@@ -355,10 +366,13 @@ fn exit_lightweight<R: Runtime>(app: &AppHandle<R>) {
     }
     // Window exists now: Windows skip_taskbar was a no-op before recreate.
     apply_dock_visible(app, true);
+    // 轻量模式重建的窗口默认落在配置尺寸，显示前恢复上次的位置与尺寸。
+    crate::window_state::restore(app);
     if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
+        crate::window_state::apply_pending_maximize(&window);
     }
     emit_main_window_visible(app, true);
     LIGHTWEIGHT_MODE.store(false, Ordering::Release);
@@ -669,6 +683,8 @@ fn build_tray_menu<R: Runtime, M: Manager<R>>(app: &M) -> tauri::Result<Menu<R>>
         companion_enabled,
         None::<&str>,
     )?;
+    let reset_window_item =
+        MenuItem::with_id(app, "reset-main-window", "恢复默认窗口", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit-app", "退出应用", true, None::<&str>)?;
 
     MenuBuilder::new(app)
@@ -682,6 +698,8 @@ fn build_tray_menu<R: Runtime, M: Manager<R>>(app: &M) -> tauri::Result<Menu<R>>
         .separator()
         .item(&companion_toggle)
         .item(&companion_settings)
+        .separator()
+        .item(&reset_window_item)
         .separator()
         .item(&quit_item)
         .build()

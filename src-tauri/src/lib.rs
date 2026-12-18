@@ -6,6 +6,8 @@ mod instance_lock;
 #[cfg(desktop)]
 mod tray;
 mod update_service;
+#[cfg(desktop)]
+mod window_state;
 
 use std::time::Duration;
 use tauri::Emitter;
@@ -194,6 +196,9 @@ pub fn run() {
                 #[cfg(target_os = "macos")]
                 instance_lock::acquire_or_exit(app.handle());
                 tray::setup(app)?;
+                // 主窗口由配置创建为不可见；在显示前恢复上次的位置、尺寸与最大化状态，
+                // 首次启动（无保存状态）则居中显示。
+                window_state::restore(app.handle());
                 // 主窗口由配置创建为不可见；在事件循环呈现前决定本次启动是否静默。
                 // 仅系统自启（精确 `--hidden` 参数）进入静默托盘，普通启动立即显示主窗口。
                 tray::setup_startup_visibility(
@@ -314,9 +319,13 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
 
-    app.run(|_app_handle, event| {
+    app.run(|app_handle, event| {
         #[cfg(desktop)]
         {
+            // 应用退出前落盘主窗口几何状态（托盘退出走 app.exit，窗口此后不再可查询）。
+            if matches!(event, tauri::RunEvent::Exit) {
+                window_state::save_now(app_handle);
+            }
             // 点击 Dock / Finder 再次激活已运行实例：窗口已隐藏到托盘时显示主窗口。
             // `Reopen` 在主线程派发，可直接调用窗口路径。
             #[cfg(target_os = "macos")]
@@ -325,7 +334,7 @@ pub fn run() {
                 ..
             } = &event
             {
-                tray::show_main_window_on_reopen(_app_handle);
+                tray::show_main_window_on_reopen(app_handle);
             }
             tray::on_run_event(event);
         }
