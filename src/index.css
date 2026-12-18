@@ -147,7 +147,25 @@
 
 @layer base {
   * {
-    @apply border-border outline-ring/50;
+    @apply border-border;
+  }
+  /*
+   * 全站唯一的焦点样式实现：仅键盘聚焦（以及 Chromium 视为可输入控件而匹配
+   * :focus-visible 的 input/select/textarea）显示主题色焦点环。
+   * 组件内不要再手写 focus-visible:ring / outline-none；非交互容器与菜单项
+   * 若需屏蔽，保留局部的 outline-none / outline-hidden 即可（utilities 层优先级更高）。
+   */
+  :where(
+      a,
+      button,
+      input:not([type="hidden"]),
+      select,
+      textarea,
+      summary,
+      [tabindex]:not([tabindex="-1"])
+    ):not([aria-hidden="true"]):focus-visible {
+    outline: 2px solid color-mix(in oklab, var(--ring) 50%, transparent);
+    outline-offset: 2px;
   }
   html {
     height: 100%;

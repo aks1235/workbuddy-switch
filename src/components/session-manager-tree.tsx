@@ -149,7 +149,7 @@ export function SessionManagerTree({
             <div className="sticky top-0 z-10 flex items-center gap-2 rounded-md bg-background px-2 py-1.5">
               <button
                 type="button"
-                className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded px-1.5 py-1 text-left hover:bg-accent/50"
+                className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded px-1.5 py-1 text-left transition-colors hover:bg-accent/50"
                 onClick={() => onToggleExpanded(kind.key)}
                 aria-expanded={kindOpen}
                 aria-label={`${kindOpen ? "折叠" : "展开"}${kind.label}`}
@@ -178,7 +178,7 @@ export function SessionManagerTree({
                     <div className="flex items-center gap-2 px-2 py-1.5 pl-8">
                       <button
                         type="button"
-                        className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded px-1.5 py-1 text-left hover:bg-accent/50"
+                        className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded px-1.5 py-1 text-left transition-colors hover:bg-accent/50"
                         onClick={() => onToggleExpanded(folder.key)}
                         aria-expanded={folderOpen}
                         aria-label={`${folderOpen ? "折叠" : "展开"}文件夹 ${folder.label}`}

@@ -174,7 +174,7 @@ export function SessionTreeList({
               />
               <button
                 type="button"
-                className="flex min-w-0 flex-1 cursor-pointer items-center gap-1 rounded px-1 py-0.5 text-left hover:bg-accent/50"
+                className="flex min-w-0 flex-1 cursor-pointer items-center gap-1 rounded px-1 py-0.5 text-left transition-colors hover:bg-accent/50"
                 onClick={() => onToggleExpanded(kind.key)}
                 aria-expanded={kindOpen}
                 aria-label={`${kindOpen ? "折叠" : "展开"}${kind.label}`}
@@ -217,7 +217,7 @@ export function SessionTreeList({
                       />
                       <button
                         type="button"
-                        className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded px-1 py-0.5 text-left hover:bg-accent/50"
+                        className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded px-1 py-0.5 text-left transition-colors hover:bg-accent/50"
                         onClick={() => onToggleExpanded(folder.key)}
                         aria-expanded={folderOpen}
                         aria-label={`${folderOpen ? "折叠" : "展开"}文件夹 ${folder.label}`}

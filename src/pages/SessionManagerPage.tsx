@@ -6,6 +6,7 @@ import { SessionResidualCleanupDialog } from "@/components/session-residual-clea
 import { SessionManagerTree, smFolderLabel, smGroupKey } from "@/components/session-manager-tree";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { displayName } from "@/lib/account-display";
 import * as api from "@/lib/api";
@@ -247,23 +248,21 @@ export default function SessionManagerPage() {
         </div>
 
         <div className="mt-5 flex min-w-0 flex-wrap items-center gap-3">
-          <select
-            value={accountId}
-            onChange={(event) => changeAccount(event.target.value)}
-            disabled={noAccount}
-            aria-label="选择账号"
-            className="h-9 min-w-0 max-w-[320px] flex-1 rounded-md border border-input bg-background px-3 text-sm outline-none focus:ring-2 focus:ring-ring/50 disabled:opacity-50"
-          >
-            {noAccount ? (
-              <option value="">暂无账号</option>
-            ) : (
-              workbuddyAccounts.map((account: AccountMeta) => (
-                <option key={account.id} value={account.id}>
+          <Select value={accountId} onValueChange={changeAccount} disabled={noAccount}>
+            <SelectTrigger
+              aria-label="选择账号"
+              className="h-9 min-w-0 max-w-[320px] flex-1 bg-background"
+            >
+              <SelectValue placeholder="暂无账号" />
+            </SelectTrigger>
+            <SelectContent>
+              {workbuddyAccounts.map((account: AccountMeta) => (
+                <SelectItem key={account.id} value={account.id}>
                   {displayName(account)} · {variantLabel(accountVariant(account))}
-                </option>
-              ))
-            )}
-          </select>
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
           <Tabs
             value={client}
             onValueChange={(value) => changeClient(value as SessionGroupClient)}

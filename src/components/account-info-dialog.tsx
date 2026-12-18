@@ -167,7 +167,7 @@ export function AccountInfoDialog({ open, onOpenChange, account, onSaved }: Prop
             {uid && (
               <button
                 type="button"
-                className="shrink-0 cursor-pointer rounded-md p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="shrink-0 cursor-pointer rounded-md p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
                 onClick={() => void copyUid(uid)}
                 aria-label="复制 UID"
                 title="复制 UID"

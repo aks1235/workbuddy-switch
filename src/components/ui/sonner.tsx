@@ -30,7 +30,7 @@ export function Toaster(props: ToasterProps) {
           description: "!text-xs !leading-5 !text-muted-foreground",
           icon: "!mr-0 !self-start !pt-0.5",
           closeButton:
-            "!size-5 !border-slate-200 !bg-popover !text-muted-foreground !shadow-sm hover:!bg-accent hover:!text-foreground focus-visible:!ring-2 focus-visible:!ring-brand/30",
+            "!size-5 !border-slate-200 !bg-popover !text-muted-foreground !shadow-sm hover:!bg-accent hover:!text-foreground",
           actionButton: "!h-7 !rounded-md !bg-brand !px-2.5 !text-xs !text-brand-foreground",
           cancelButton: "!h-7 !rounded-md !bg-muted !px-2.5 !text-xs !text-muted-foreground",
         },
