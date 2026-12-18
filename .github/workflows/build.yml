@@ -252,12 +252,12 @@ jobs:
               UPDATE_KEYS="linux-${UPDATE_ARCH}-appimage linux-${UPDATE_ARCH}" \
               UPDATE_ARCHIVE_NAME="workbuddy-switch-linux-${UPDATE_ARCH}.AppImage" \
               UPDATE_JSON_NAME="latest-linux-${UPDATE_ARCH}.json" \
-              BUNDLE_DIR="$LINUX_ROOT/appimage" sh scripts/gen-update-json.sh
+              BUNDLE_DIR="$LINUX_ROOT/appimage" sh scripts/gen-update-json.sh "${GITHUB_REPOSITORY%/*}" "${GITHUB_REPOSITORY#*/}"
             UPDATE_VERSION="$VER" UPDATE_OS=linux UPDATE_ARCH="$UPDATE_ARCH" UPDATE_BUNDLE=deb \
               UPDATE_KEYS="linux-${UPDATE_ARCH}-deb" \
               UPDATE_ARCHIVE_NAME="workbuddy-switch-linux-${UPDATE_ARCH}.deb" \
               UPDATE_JSON_NAME="latest-linux-deb-${UPDATE_ARCH}.json" \
-              BUNDLE_DIR="$LINUX_ROOT/deb" sh scripts/gen-update-json.sh
+              BUNDLE_DIR="$LINUX_ROOT/deb" sh scripts/gen-update-json.sh "${GITHUB_REPOSITORY%/*}" "${GITHUB_REPOSITORY#*/}"
             cp "$LINUX_ROOT/appimage/latest-linux-${UPDATE_ARCH}.json" dist-bin/
             cp "$LINUX_ROOT/deb/latest-linux-deb-${UPDATE_ARCH}.json" dist-bin/
             exit 0
@@ -282,7 +282,7 @@ jobs:
           if [ "$UPDATE_OS" = "windows" ]; then
             cmp -s "dist-bin/$UPDATE_ARCHIVE_NAME" "dist-bin/workbuddy-switch_${VER}_x64-setup.exe"
           fi
-          UPDATE_VERSION="$VER" sh scripts/gen-update-json.sh
+          UPDATE_VERSION="$VER" sh scripts/gen-update-json.sh "${GITHUB_REPOSITORY%/*}" "${GITHUB_REPOSITORY#*/}"
           MANIFEST="$BUNDLE_DIR/latest-${UPDATE_OS}-${UPDATE_ARCH}.json"
           test -f "$MANIFEST"
           cp "$MANIFEST" dist-bin/
@@ -310,6 +310,8 @@ jobs:
         env:
           # 缺平台是静默故障（Linux 曾因此 18 个版本收不到更新），合并后强制校验键齐全
           REQUIRED_PLATFORMS: darwin-aarch64,darwin-x86_64,windows-x86_64-nsis,windows-x86_64,linux-x86_64,linux-x86_64-deb,linux-x86_64-appimage
+          # 下载地址必须指向当前仓库，避免仓库迁移后清单仍指向旧 owner 导致下载 404
+          EXPECTED_REPOSITORY: ${{ github.repository }}
         run: python3 scripts/merge-update-manifests.py artifacts
 
       - name: Upload to GitHub Release

@@ -113,6 +113,26 @@ def missing_platforms(merged: dict, required: list[str]) -> list[str]:
     return [key for key in required if key not in platforms]
 
 
+def expected_repository() -> str:
+    return os.environ.get("EXPECTED_REPOSITORY", "").strip().strip("/")
+
+
+def invalid_download_urls(merged: dict, repository: str) -> list[str]:
+    """返回未指向指定仓库 Releases 资产的平台条目（形如 `key: url`）。"""
+    if not repository:
+        return []
+    prefix = f"https://github.com/{repository}/releases/"
+    platforms = merged.get("platforms")
+    if not isinstance(platforms, dict):
+        platforms = {}
+    invalid: list[str] = []
+    for key, entry in platforms.items():
+        url = entry.get("url") if isinstance(entry, dict) else None
+        if not isinstance(url, str) or not url.startswith(prefix):
+            invalid.append(f"{key}: {url}")
+    return invalid
+
+
 def _self_test() -> None:
     import tempfile
 
@@ -241,6 +261,33 @@ def _self_test() -> None:
         assert missing_platforms(merged, expected) == []
         assert missing_platforms(merged, [*expected, "linux-aarch64"]) == ["linux-aarch64"]
         assert missing_platforms(merged, ["linux-x86_64-deb"]) == []
+        # 下载地址门禁：必须指向指定仓库，旧 owner 或外部地址都要报告
+        repo = "zhujinrun/workbuddy-switch"
+        assert set(invalid_download_urls(merged, repo)) == {
+            f"{key}: https://example/{url}"
+            for key, url in [
+                ("darwin-aarch64", "mac-arm.app.tar.gz"),
+                ("darwin-x86_64", "mac-intel.app.tar.gz"),
+                ("windows-x86_64-nsis", "win-setup.exe"),
+                ("windows-x86_64", "win-setup.exe"),
+                ("linux-x86_64-appimage", "workbuddy-switch-linux-x86_64.AppImage"),
+                ("linux-x86_64", "workbuddy-switch-linux-x86_64.AppImage"),
+                ("linux-x86_64-deb", "workbuddy-switch-linux-x86_64.deb"),
+            ]
+        }
+        ok_merged = {
+            "platforms": {
+                "windows-x86_64": {
+                    "url": "https://github.com/zhujinrun/workbuddy-switch/releases/download/v0.1.66/a.exe"
+                },
+                "darwin-aarch64": {
+                    "url": "https://github.com/changexbc/workbuddy-switch/releases/download/v0.1.66/a.tar.gz"
+                },
+            }
+        }
+        assert invalid_download_urls(ok_merged, repo) == [
+            "darwin-aarch64: https://github.com/changexbc/workbuddy-switch/releases/download/v0.1.66/a.tar.gz"
+        ]
         print("merge-update-manifests: self-test ok")
 
 
@@ -255,8 +302,9 @@ def main() -> int:
         return 1
     print(f"merge-update-manifests: 已生成 {latest}")
     required = required_platforms()
+    repository = expected_repository()
+    merged = json.loads(latest.read_text(encoding="utf-8"))
     if required:
-        merged = json.loads(latest.read_text(encoding="utf-8"))
         missing = missing_platforms(merged, required)
         if missing:
             print(
@@ -264,6 +312,15 @@ def main() -> int:
                 file=sys.stderr,
             )
             return 1
+    invalid_urls = invalid_download_urls(merged, repository)
+    if invalid_urls:
+        print(
+            f"merge-update-manifests: 下载地址未指向 {repository}，请检查清单生成参数：",
+            file=sys.stderr,
+        )
+        for item in invalid_urls:
+            print(f"  {item}", file=sys.stderr)
+        return 1
     return 0
 
 
