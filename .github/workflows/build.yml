@@ -314,7 +314,11 @@ jobs:
           EXPECTED_REPOSITORY: ${{ github.repository }}
         run: python3 scripts/merge-update-manifests.py artifacts
 
+      - name: Extract release notes
+        run: python3 scripts/extract-changelog.py "${GITHUB_REF_NAME}" > "${{ runner.temp }}/release-notes.md"
+
       - name: Upload to GitHub Release
         uses: softprops/action-gh-release@v3
         with:
+          body_path: ${{ runner.temp }}/release-notes.md
           files: artifacts/*
