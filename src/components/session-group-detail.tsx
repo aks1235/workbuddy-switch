@@ -12,6 +12,8 @@ import { Popover, PopoverArrow, PopoverContent, PopoverTrigger } from "@/compone
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { displayName } from "@/lib/account-display";
+import { DETAIL_TITLE, ITEM_TITLE, SECTION_TITLE } from "@/lib/typography";
+import { cn } from "@/lib/utils";
 import { accountVariant, variantIsIntl, variantLabel } from "@/lib/variant";
 import type { SessionGroupClient, SessionGroupCurrentAccount, SessionGroupDetail, SessionGroupMemberDetail, SessionGroupUnifyPlan } from "@/lib/types";
 import "./session-group-detail.css";
@@ -203,7 +205,7 @@ export function GroupDetailPanel(props: GroupDetailPanelProps) {
         <Skeleton className="h-6 w-3/4" /><Skeleton className="h-5 w-28" /><Skeleton className="h-12 w-full" /><Skeleton className="h-5 w-32" /><Skeleton className="h-52 w-full" />
       </div>}
       {detail && <>
-        <h2 className="session-detail-title break-words text-lg font-semibold leading-snug tracking-tight">{detail.title}</h2>
+        <h2 className={cn("session-detail-title break-words", DETAIL_TITLE)}>{detail.title}</h2>
         <div className="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1">
           <Badge variant="success">{clientNames[props.client]}</Badge>
           <span className="flex min-w-0 items-center gap-1 text-[11px] text-muted-foreground"><Folder className="size-3 shrink-0" /><span className="truncate" title={detail.projectLabel}>{detail.projectLabel || "未标记项目"}</span></span>
@@ -216,7 +218,7 @@ export function GroupDetailPanel(props: GroupDetailPanelProps) {
           <Button variant="ghost" size="icon" className={`absolute right-2 top-1 size-7 ${conflict ? "hover:bg-destructive/10" : canBatch ? "hover:bg-amber-500/10" : "hover:bg-emerald-500/10"}`} aria-label="重新检查会话状态" title="重新检查" disabled={props.loading || props.busy} onClick={props.onRetry}><RefreshCw className={`size-3.5 ${props.loading ? "animate-spin" : ""}`} /></Button>
         </Alert>
         <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-          <div><h3 className="text-sm font-semibold">{divergence ? "内容分支图" : "会话关联图"}</h3><p className="mt-0.5 text-[11px] leading-4 text-muted-foreground">{divergence ? `共同旧版上的 ${divergence.branches.length} 条独立更新` : "同一会话，在不同账号中各有一份"}</p></div>
+          <div><h3 className={SECTION_TITLE}>{divergence ? "内容分支图" : "会话关联图"}</h3><p className="mt-0.5 text-[11px] leading-4 text-muted-foreground">{divergence ? `共同旧版上的 ${divergence.branches.length} 条独立更新` : "同一会话，在不同账号中各有一份"}</p></div>
           <span className="rounded-full bg-muted px-2 py-0.5 text-[11px] tabular-nums text-muted-foreground">{detail.members.length} 个账号</span>
         </div>
         <div className="relationship-canvas rounded-xl border border-brand/10 bg-brand/5 p-3">
@@ -229,7 +231,7 @@ export function GroupDetailPanel(props: GroupDetailPanelProps) {
           <svg className="relationship-connections" aria-hidden="true">{connections.map((line, index) => <g key={index} data-line-tone={line.tone}><path d={line.path} />{line.points.map((point, pointIndex) => <circle key={pointIndex} cx={point.x} cy={point.y} r="3.5" />)}</g>)}</svg>
           <div className="relationship-root" data-session-hub>
             <span className="flex size-9 shrink-0 items-center justify-center rounded-lg border border-brand/25 bg-brand/10 text-brand"><FileText className="size-5" /></span>
-            <div><p className="text-sm font-semibold">{divergence ? "共同旧版" : "同一会话"}</p><p className="mt-0.5 text-[11px] text-muted-foreground">{divergence ? `${divergence.commonMemberIds.length} 个账号内容相同` : `${detail.members.length} 个关联账号`}</p></div>{equal && <Badge variant="success">内容一致</Badge>}
+            <div><p className={ITEM_TITLE}>{divergence ? "共同旧版" : "同一会话"}</p><p className="mt-0.5 text-[11px] text-muted-foreground">{divergence ? `${divergence.commonMemberIds.length} 个账号内容相同` : `${detail.members.length} 个关联账号`}</p></div>{equal && <Badge variant="success">内容一致</Badge>}
           </div>
           <ul className="relationship-members" aria-label="关联账号副本">
             {displayMembers.map((member, index) => {
@@ -246,7 +248,7 @@ export function GroupDetailPanel(props: GroupDetailPanelProps) {
               return <li key={member.memberId} className="relationship-branch" style={{ gridColumn: index < commonCount ? 1 : 3, gridRow: index < commonCount ? index + 1 : index - commonCount + 1 }} data-session-member={member.memberId} data-link-state={member.linkState} data-graph-role={graphRole} data-branch-index={branchIndex}>
                   <article className={`relative min-w-0 rounded-lg border bg-card p-2.5 shadow-xs ${isActive ? "border-border" : "border-dashed border-border text-muted-foreground"}`}>
                     <div className="flex min-w-0 items-start justify-between gap-2">
-                      <h4 className="min-w-0 break-words text-sm font-semibold [overflow-wrap:anywhere]">{member.accountName}</h4>
+                      <h4 className={cn("min-w-0 break-words [overflow-wrap:anywhere]", ITEM_TITLE)}>{member.accountName}</h4>
                       <div className="flex shrink-0 items-center gap-0.5">
                         <MemberVariantMark client={props.client} variant={member.variant} isCurrent={isCurrent} />
                         <DropdownMenu>
@@ -295,7 +297,7 @@ export function GroupDetailPanel(props: GroupDetailPanelProps) {
         </>}
       </footer>
       <PopoverContent side="top" collisionPadding={12} aria-label="关联新账号" className="w-[min(304px,calc(100vw-32px))] space-y-2.5 p-3">
-        <h3 className="text-xs font-semibold">关联新账号</h3>
+        <h3 className={SECTION_TITLE}>关联新账号</h3>
         <p className="text-[11px] leading-4 text-muted-foreground">{equal ? "选择任一可读取的副本，复制到新账号并建立关联。" : "将所选账号的当前副本复制到新账号，并建立关联。"}</p>
         <div className="space-y-1"><p className="text-[11px] font-medium">复制来源</p>{sourceSelect("选择复制来源")}</div>
         <div className="space-y-1"><p className="text-[11px] font-medium">目标账号</p><Select value={props.addTargetId} onValueChange={props.setAddTargetId} disabled={props.busy || detail.addTargets.length === 0}>

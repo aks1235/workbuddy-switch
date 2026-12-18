@@ -45,7 +45,6 @@
 .relationship-members { min-height: 128px; }
 /* 容器查询在首帧直接选定布局，不经 React 的窄版 → 宽版二次渲染。 */
 @container (min-width: 760px) {
-  .session-detail-title { font-size: 1.25rem; }
   .relationship-members { grid-template-columns: minmax(0,1fr) 224px minmax(0,1fr); }
   .relationship-graph[data-lineage="true"] .relationship-members { grid-template-columns: minmax(0,1fr) 260px minmax(0,1fr); }
   .relationship-root { width: 138px; min-height: 128px; padding: 10px; }

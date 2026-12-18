@@ -39,6 +39,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSepara
 import * as api from "@/lib/api";
 import { creditResourceName } from "@/lib/credit-package-names";
 import { getStackedSegmentVisualLayout } from "@/lib/stacked-bar-visuals";
+import { SECTION_TITLE } from "@/lib/typography";
 import type {
   CreditExpiry,
   CreditOfficialUsage,
@@ -646,7 +647,7 @@ function TrendChart({
   return (
     <section className="min-w-0 space-y-2.5" aria-labelledby="trend-chart-title">
       <div className="px-1">
-        <h2 id="trend-chart-title" className="text-[13px] font-medium leading-5">
+        <h2 id="trend-chart-title" className={SECTION_TITLE}>
           {officialAvailable ? "官方积分消耗" : "本地观察积分消耗"}
         </h2>
       </div>
@@ -781,7 +782,7 @@ function AccountTable({
   return (
     <section className="min-w-0 space-y-2.5" aria-labelledby="account-table-title">
       <div className="px-1">
-        <h2 id="account-table-title" className="text-[13px] font-medium leading-5">账号积分明细</h2>
+        <h2 id="account-table-title" className={SECTION_TITLE}>账号积分明细</h2>
       </div>
       <Card className="min-w-0 gap-0 overflow-hidden rounded-xl py-0 shadow-none">
         <CardHeader className="border-b px-4 py-3 sm:px-5">
@@ -994,7 +995,7 @@ function ModelBreakdown({
   return (
     <section className="min-w-0 space-y-2.5" aria-labelledby="model-breakdown-title">
       <div className="px-1">
-        <h2 id="model-breakdown-title" className="text-[13px] font-medium leading-5">按模型分类</h2>
+        <h2 id="model-breakdown-title" className={SECTION_TITLE}>按模型分类</h2>
       </div>
       <Card className="min-w-0 gap-0 overflow-hidden rounded-xl py-0 shadow-none">
         <CardHeader className="gap-0 px-4 pt-3 pb-0 sm:px-5">
@@ -1106,7 +1107,7 @@ function AccountUsageShare({
   return (
     <section className="min-w-0 space-y-2.5" aria-labelledby="account-usage-share-title">
       <div className="px-1">
-        <h2 id="account-usage-share-title" className="text-[13px] font-medium leading-5">
+        <h2 id="account-usage-share-title" className={SECTION_TITLE}>
           账号消耗构成
         </h2>
       </div>
@@ -1588,7 +1589,7 @@ function SelectedAccountDetails({
     <div className="flex min-w-0 flex-col gap-12">
       <section className="min-w-0 space-y-2.5" aria-labelledby="credit-detail-title">
         <div className="px-1">
-          <h2 id="credit-detail-title" className="text-[13px] font-medium leading-5">积分明细</h2>
+          <h2 id="credit-detail-title" className={SECTION_TITLE}>积分明细</h2>
         </div>
         <Card className="min-w-0 gap-0 overflow-hidden rounded-xl py-0 shadow-none">
           <CardHeader className="gap-0 border-b px-4 pt-3 pb-3 sm:px-5">
@@ -1640,7 +1641,7 @@ function SelectedAccountDetails({
       {/* 最近事件卡片已隐藏。恢复时取消本注释。
       <section className="min-w-0 space-y-2.5" aria-labelledby="account-events-title">
         <div className="px-1">
-          <h2 id="account-events-title" className="text-[13px] font-medium leading-5">最近事件</h2>
+          <h2 id="account-events-title" className={SECTION_TITLE}>最近事件</h2>
         </div>
         <Card className="min-w-0 gap-0 overflow-hidden rounded-xl py-0 shadow-none">
           <CardHeader className="border-b px-4 py-3 sm:px-5">
@@ -1667,7 +1668,7 @@ function UnselectedRecentEvents({ events }: { events: CreditStatsEvent[] }) {
   return (
     <section className="min-w-0 space-y-2.5" aria-labelledby="all-events-title">
       <div className="px-1">
-        <h2 id="all-events-title" className="text-[13px] font-medium leading-5">最近事件</h2>
+        <h2 id="all-events-title" className={SECTION_TITLE}>最近事件</h2>
       </div>
       <Card className="min-w-0 gap-0 overflow-hidden rounded-xl py-0 shadow-none">
         <CardHeader className="border-b px-4 py-3 sm:px-5">

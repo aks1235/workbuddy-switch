@@ -49,6 +49,7 @@ import { VscodeSwitchAccountDialog } from "@/components/vscode-switch-account-di
 import * as api from "@/lib/api";
 import { usePageActive } from "@/lib/page-active";
 import { RATE_LIMIT_CONFIG_CHANGED_EVENT } from "@/lib/rate-limit-config";
+import { ITEM_DESC, SECTION_TITLE } from "@/lib/typography";
 import { useVisibleInterval } from "@/lib/use-visible-interval";
 import {
   accountVariant,
@@ -940,8 +941,8 @@ export default function AccountsPage() {
         </div>
         <div className="relative flex flex-wrap items-center gap-x-5 gap-y-4">
           <div className="min-w-[190px] flex-1">
-            <h2 className="text-sm font-semibold text-foreground">添加与迁移账号</h2>
-            <p className="mt-1 text-xs leading-5 text-muted-foreground">
+            <h2 className={SECTION_TITLE}>添加与迁移账号</h2>
+            <p className={cn("mt-1", ITEM_DESC)}>
               {variant === "ai"
                 ? "快速接入国际版账号，或从已有环境恢复"
                 : "快速接入新账号，或从已有环境恢复"}
@@ -1031,7 +1032,7 @@ export default function AccountsPage() {
       <section className="mt-7 min-w-0" aria-labelledby="accounts-list-title">
         <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
-            <h2 id="accounts-list-title" className="text-base font-semibold tracking-tight">账号</h2>
+            <h2 id="accounts-list-title" className={SECTION_TITLE}>账号</h2>
             <Badge
               variant="secondary"
               className="h-6 min-w-6 rounded-full border-0 px-1.5 text-[11px] tabular-nums text-muted-foreground shadow-none"
@@ -1088,7 +1089,7 @@ export default function AccountsPage() {
             {variant === "ai" ? (
               <>
                 <p>暂无国际版账号。</p>
-                <p className="mt-2 text-xs leading-5">
+                <p className={cn("mt-2", ITEM_DESC)}>
                   点击上方「OAuth 登录」添加账号；本机已登录的账号也请一并添加，以便随时切回。
                   切换前请确认本机已安装 {appName}（客户端下载域名 {variantDownloadDomain(variant)}）。
                 </p>

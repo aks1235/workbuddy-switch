@@ -90,7 +90,7 @@ function Row({
 }) {
   return (
     <div className={`flex items-center gap-3 rounded-md py-2.5 pr-3 ${indentClass}`}>
-      <span className="min-w-0 flex-1 truncate text-base" title={session.title}>
+      <span className="min-w-0 flex-1 truncate text-sm leading-5" title={session.title}>
         {session.title}
       </span>
       {(() => {
@@ -154,7 +154,7 @@ export function SessionManagerTree({
                 aria-expanded={kindOpen}
                 aria-label={`${kindOpen ? "折叠" : "展开"}${kind.label}`}
               >
-                <span className="min-w-0 flex-1 truncate text-base font-medium">
+                <span className="min-w-0 flex-1 truncate text-sm font-medium leading-5">
                   {kind.label}
                   <span className="ml-1 font-normal text-muted-foreground">({kind.count})</span>
                 </span>
@@ -184,7 +184,7 @@ export function SessionManagerTree({
                         aria-label={`${folderOpen ? "折叠" : "展开"}文件夹 ${folder.label}`}
                       >
                         <Folder className="size-4 shrink-0 text-muted-foreground" />
-                        <span className="min-w-0 flex-1 truncate text-base">{folder.label}</span>
+                        <span className="min-w-0 flex-1 truncate text-sm leading-5">{folder.label}</span>
                         {folderOpen ? (
                           <ChevronDown className="size-4 shrink-0 text-muted-foreground" />
                         ) : (

@@ -15,6 +15,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSepara
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { CodeBuddyCnIdeMark, CodeBuddyMark, JetbrainsMark, VscodeExtMark, WorkBuddyMark } from "@/components/product-marks";
 import type { ToolId } from "@/lib/supported-tools";
+import { ITEM_DESC, ITEM_TITLE } from "@/lib/typography";
 import { usePageActive } from "@/lib/page-active";
 import { cn } from "@/lib/utils";
 import { accountIdentity, displayName } from "@/lib/account-display";
@@ -578,7 +579,7 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onShowInf
 
         {compact ? (
           <div className="relative z-10 flex w-full min-w-0 items-center gap-2 pr-10">
-            <h3 className="min-w-0 flex-1 truncate text-[13px] font-semibold leading-5" title={name}>{name}</h3>
+            <h3 className={cn("min-w-0 flex-1 truncate", ITEM_TITLE)} title={name}>{name}</h3>
             <div className="hidden shrink-0 items-center gap-1 min-[420px]:flex">{statusChips}</div>
             <div className="ml-auto flex shrink-0 items-center gap-1">
               {toolEnabled("workbuddy") && (workbuddyActive ? (
@@ -715,8 +716,8 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onShowInf
           <div className={cn("relative z-10 flex w-full min-w-0 items-center gap-3", workbuddyActive || codebuddyCliActive ? "pr-[112px]" : "pr-10")}>
             <div className={cn("flex size-12 shrink-0 items-center justify-center rounded-full text-base font-semibold ring-4 ring-white/65", avatarClass)}>{name.charAt(0).toUpperCase()}</div>
             <div className="min-w-0 flex-1">
-              <h3 className="truncate text-sm font-semibold leading-5" title={name}>{name}</h3>
-              <p className="mt-0.5 truncate text-xs leading-5 text-muted-foreground" title={account.email || account.uid || account.id}>{accountIdentity(account)}</p>
+              <h3 className={cn("truncate", ITEM_TITLE)} title={name}>{name}</h3>
+              <p className={cn("mt-0.5 truncate", ITEM_DESC)} title={account.email || account.uid || account.id}>{accountIdentity(account)}</p>
               <div className="mt-1.5 flex min-w-0 flex-wrap items-center gap-1.5">{statusChips}</div>
             </div>
           </div>

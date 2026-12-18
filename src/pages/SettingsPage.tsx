@@ -38,6 +38,7 @@ import { setSessionsNavEnabled, useSessionsNavEnabled } from "@/lib/nav-prefs";
 import { notifyRateLimitConfigChanged } from "@/lib/rate-limit-config";
 import { setDefaultArchiveSyncEnabled, useDefaultArchiveSyncEnabled } from "@/lib/sync-prefs";
 import { getThemePreference, setThemePreference, type ThemePreference } from "@/lib/theme";
+import { FIELD_LABEL, ITEM_DESC, SECTION_TITLE } from "@/lib/typography";
 import { SUPPORTED_TOOLS, setToolEnabled, useSupportedTools, type ToolId } from "@/lib/supported-tools";
 import type {
   AccountMeta,
@@ -83,7 +84,7 @@ function SettingsGroup({ id, title, children }: SettingsGroupProps) {
   return (
     <section className="min-w-0 space-y-2.5" aria-labelledby={id}>
       <div className="px-1">
-        <h2 id={id} className="text-sm font-semibold leading-5">
+        <h2 id={id} className={SECTION_TITLE}>
           {title}
         </h2>
       </div>
@@ -126,14 +127,14 @@ function SettingsFieldRow({
     <SettingsRow className={cn("flex-col items-stretch gap-2 sm:flex-row sm:items-center", className)}>
       <div className="min-w-0 flex-1">
         {htmlFor ? (
-          <Label htmlFor={htmlFor} className="text-sm leading-5">
+          <Label htmlFor={htmlFor} className={FIELD_LABEL}>
             {label}
           </Label>
         ) : (
-          <div className="text-sm font-medium leading-5">{label}</div>
+          <div className={FIELD_LABEL}>{label}</div>
         )}
         {description && (
-          <p className="mt-0.5 text-xs leading-5 text-muted-foreground">{description}</p>
+          <p className={cn("mt-0.5", ITEM_DESC)}>{description}</p>
         )}
       </div>
       <div className="flex min-w-0 w-full shrink-0 justify-end sm:w-auto">
@@ -183,9 +184,9 @@ function AccordionSettingsRow({
       >
         <AccordionTrigger chevron={!actions} className="min-w-0 flex-1 gap-0 py-0">
           <div className="min-w-0 flex-1">
-            <div className="text-sm font-medium leading-5">{label}</div>
+            <div className={FIELD_LABEL}>{label}</div>
             {description && (
-              <p className="mt-0.5 text-xs leading-5 text-muted-foreground">{description}</p>
+              <p className={cn("mt-0.5", ITEM_DESC)}>{description}</p>
             )}
           </div>
           {actions && (
@@ -1139,7 +1140,7 @@ function AutoRotateCard() {
                   onChange={(text) => onNumberChange("min_remaining_credits", text)}
                   onCommit={(raw) => onNumberCommit("min_remaining_credits", raw)}
                 />
-                <p className="pt-1 text-[13px] leading-5 text-muted-foreground">
+                <p className={cn("pt-1", ITEM_DESC)}>
                   切换时机：目标账号剩余到期时间少于「紧迫阈值」且比当前账号早超过「差异阈值」，且目标剩余积分不低于「最小剩余积分」。检测到有 CodeBuddy CLI 会话在运行时，本次轮换会跳过并在当日最多提示 5 次；重启 CLI 后新账号才会生效。
                 </p>
               </div>

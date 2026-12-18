@@ -59,6 +59,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import * as api from "@/lib/api";
 import { getStackedSegmentVisualLayout } from "@/lib/stacked-bar-visuals";
+import { SECTION_TITLE } from "@/lib/typography";
 import type {
   TokenStatistics,
   TokenStatsGroup,
@@ -287,7 +288,7 @@ function overviewTotals(source: TokenStatsSource, range: OverviewRangeKey): Toke
 function SectionTitle({ id, children }: { id: string; children: ReactNode }) {
   return (
     <div className="px-1">
-      <h2 id={id} className="text-[13px] font-medium leading-5">
+      <h2 id={id} className={SECTION_TITLE}>
         {children}
       </h2>
     </div>
