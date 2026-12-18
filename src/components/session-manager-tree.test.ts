@@ -69,4 +69,31 @@ describe("SessionManagerTree 空间分组", () => {
     );
     expect(html.match(/折叠文件夹 示例空间/g)).toHaveLength(1);
   });
+
+  it("任务与空间子节点前均展示文件图标", () => {
+    const task = session({ id: "t1", title: "任务会话", isPlayground: true });
+    const space = session({
+      id: "s1",
+      title: "空间会话",
+      spaceId: "sp-demo",
+      spaceName: "示例空间",
+    });
+    const html = renderToStaticMarkup(
+      createElement(SessionManagerTree, {
+        sessions: [task, space],
+        expanded: new Set(["task", "space", "space:sp-demo"]),
+        onToggleExpanded: () => {},
+      }),
+    );
+    expect(html.match(/lucide-file/g)).toHaveLength(2);
+    // 逐行断言：会话行保留扫读悬停高亮，但不带 cursor-pointer（整行不可点击）。
+    const rows = [...html.matchAll(/<div class="([^"]*)"><svg[^>]*lucide-file/g)];
+    expect(rows).toHaveLength(2);
+    for (const [, className] of rows) {
+      expect(className).toContain("hover:bg-accent/50");
+      expect(className).not.toContain("cursor-pointer");
+    }
+    expect(html).toContain("任务会话");
+    expect(html).toContain("空间会话");
+  });
 });

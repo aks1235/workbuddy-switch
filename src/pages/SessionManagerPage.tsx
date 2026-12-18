@@ -195,7 +195,7 @@ export default function SessionManagerPage() {
     <PageContainer>
       <PageHeader
         title="会话管理"
-        description="按账号总览会话的任务与空间分布，查看工作目录状态、修复挂在旧目录的会话，清理已删会话的空间残留。"
+        description="统一管理各账号下的任务与空间分布，按需修复或清理。"
         actions={
           <>
             <Button

@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { ChevronDown, ChevronRight, Folder } from "lucide-react";
+import { ChevronDown, ChevronRight, Folder, File } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { cwdFolderLabel, sessionGroupKey, sessionGroupLabel } from "@/lib/session-grouping";
@@ -8,8 +8,8 @@ import type { Session } from "@/lib/types";
 /**
  * 「会话管理」页专用会话树（独立于切号弹框的 `session-tree.tsx`）。
  *
- * - 只读总览：没有勾选框，不做任何选择动作；
- * - 放大排版：文字、图标、间距均比弹框大一档；
+ * - 只读总览：没有勾选框，不做任何选择动作；行悬停高亮仅用于扫读定位；
+ * - 字号与弹框一致（14px），行高与缩进略宽，便于浏览任务 / 空间层级；
  * - 行尾 `renderTrailing` 展示目录状态；后续修复目录入口可直接挂在这里，
  *   不会影响切号弹框 / 关联会话页的勾选逻辑。
  */
@@ -89,7 +89,10 @@ function Row({
   trailing?: (session: Session) => ReactNode;
 }) {
   return (
-    <div className={`flex items-center gap-3 rounded-md py-2.5 pr-3 ${indentClass}`}>
+    <div
+      className={`flex items-center gap-3 rounded-md py-2.5 pr-3 transition-colors hover:bg-accent/50 ${indentClass}`}
+    >
+      <File aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
       <span className="min-w-0 flex-1 truncate text-sm leading-5" title={session.title}>
         {session.title}
       </span>
