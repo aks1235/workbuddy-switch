@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { PageContainer, PageHeader } from "@/components/page-layout";
 import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from "@/components/ui/accordion";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import {
@@ -2119,13 +2120,11 @@ function RateLimitCard() {
 /** 设置页：演示模式不渲染自动签到；Agent Companion 只在桌面正式版显示。 */
 export default function SettingsPage() {
   return (
-    <div className="mx-auto min-w-0 w-full max-w-3xl px-4 py-6 sm:px-6 sm:py-8">
-      <header className="mb-10 sm:mb-12">
-        <h1 className="text-2xl font-semibold tracking-tight">设置</h1>
-        <p className="mt-2 text-sm leading-6 text-muted-foreground">
-          {api.isDemoMode() ? "限额监听、权限检测与自动更新配置。" : "自动签到、限额监听、权限检测与自动更新配置。"}
-        </p>
-      </header>
+    <PageContainer className="max-w-3xl">
+      <PageHeader
+        title="设置"
+        description={api.isDemoMode() ? "限额监听、权限检测与自动更新配置。" : "自动签到、限额监听、权限检测与自动更新配置。"}
+      />
 
       <div className="min-w-0 space-y-12">
         <AppearanceCard />
@@ -2140,6 +2139,6 @@ export default function SettingsPage() {
         <ErrorLogCard />
         {api.isWebui() && !api.isDemoMode() ? null : <UpdateCard />}
       </div>
-    </div>
+    </PageContainer>
   );
 }

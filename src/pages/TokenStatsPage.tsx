@@ -35,6 +35,7 @@ import {
   type ChartConfig,
 } from "@/components/ui/chart";
 import { DemoAction } from "@/components/demo-action";
+import { PageContainer, PageHeader } from "@/components/page-layout";
 import { CodeBuddyCnIdeMark, CodeBuddyMark, WorkBuddyAiMark, WorkBuddyMark } from "@/components/product-marks";
 import {
   Dialog,
@@ -1589,49 +1590,39 @@ export default function TokenStatsPage() {
   const source = stats?.sources.find((item) => item.source === active);
 
   return (
-    <div className="mx-auto w-full max-w-[1180px] min-w-0 px-4 py-6 sm:px-8 sm:py-9">
-      <header className="mb-6 flex min-w-0 flex-wrap items-start justify-between gap-4">
-        <div className="min-w-0">
-          {loading && !stats ? (
-            <div aria-hidden="true">
-              <Skeleton className="h-8 w-40" />
-              <Skeleton className="mt-2 h-5 w-64 max-w-full" />
-            </div>
-          ) : (
-            <>
-              <h1 className="text-[28px] font-semibold tracking-tight">Token 统计</h1>
-              <p className="mt-2 max-w-2xl text-sm leading-6 text-muted-foreground">
-                当前数据更新于 {stats ? formatDateTime(stats.generatedAt) : "—"}
-              </p>
-            </>
-          )}
-        </div>
-        <div className="flex max-w-full flex-wrap items-center justify-end gap-2">
-          {active === "codebuddy-cli" && (
-            <Button
-              className="shrink-0"
-              variant="outline"
-              size="sm"
-              onClick={() => setDetailOpen(true)}
-            >
-              <ListTree />
-              查看请求明细
-            </Button>
-          )}
-          <DemoAction>
-            <Button
-              className="shrink-0"
-              variant="outline"
-              size="sm"
-              onClick={() => setReload((value) => value + 1)}
-              disabled={loading}
-            >
-              {loading ? <Loader2 className="animate-spin" /> : <RefreshCw />}
-              刷新统计
-            </Button>
-          </DemoAction>
-        </div>
-      </header>
+    <PageContainer>
+      <PageHeader
+        loading={loading && !stats}
+        title="Token 统计"
+        description={<>当前数据更新于 {stats ? formatDateTime(stats.generatedAt) : "—"}</>}
+        actions={
+          <>
+            {active === "codebuddy-cli" && (
+              <Button
+                className="shrink-0"
+                variant="outline"
+                size="sm"
+                onClick={() => setDetailOpen(true)}
+              >
+                <ListTree />
+                查看请求明细
+              </Button>
+            )}
+            <DemoAction>
+              <Button
+                className="shrink-0"
+                variant="outline"
+                size="sm"
+                onClick={() => setReload((value) => value + 1)}
+                disabled={loading}
+              >
+                {loading ? <Loader2 className="animate-spin" /> : <RefreshCw />}
+                刷新统计
+              </Button>
+            </DemoAction>
+          </>
+        }
+      />
 
       {/* 数据源 Tab 独占一行：数据源变多时不与右上角操作挤在同一排 */}
       {loading && !stats ? (
@@ -1713,6 +1704,6 @@ export default function TokenStatsPage() {
           source={source}
         />
       )}
-    </div>
+    </PageContainer>
   );
 }

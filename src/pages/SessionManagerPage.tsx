@@ -4,6 +4,7 @@ import { Folder, Loader2, MessagesSquare, RefreshCw, Search, Sparkle, Trash2 } f
 import { SessionCwdRepairDialog } from "@/components/session-cwd-repair-dialog";
 import { SessionResidualCleanupDialog } from "@/components/session-residual-cleanup-dialog";
 import { SessionManagerTree, smFolderLabel, smGroupKey } from "@/components/session-manager-tree";
+import { PageContainer, PageHeader } from "@/components/page-layout";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -191,16 +192,12 @@ export default function SessionManagerPage() {
   const noAccount = workbuddyAccounts.length === 0;
 
   return (
-    <div className="mx-auto w-full max-w-[1180px] min-w-0 px-6 py-8 sm:px-8 sm:py-9">
-      <header className="mb-6">
-        <div className="flex min-w-0 flex-wrap items-start justify-between gap-4">
-          <div className="min-w-0">
-            <h1 className="text-[28px] font-semibold tracking-tight">会话管理</h1>
-            <p className="mt-2 max-w-2xl text-sm leading-6 text-muted-foreground">
-              按账号总览会话的任务与空间分布，查看工作目录状态、修复挂在旧目录的会话，清理已删会话的空间残留。
-            </p>
-          </div>
-          <div className="flex max-w-full flex-wrap items-center justify-end gap-2">
+    <PageContainer>
+      <PageHeader
+        title="会话管理"
+        description="按账号总览会话的任务与空间分布，查看工作目录状态、修复挂在旧目录的会话，清理已删会话的空间残留。"
+        actions={
+          <>
             <Button
               variant="outline"
               size="sm"
@@ -244,10 +241,10 @@ export default function SessionManagerPage() {
               <Trash2 />
               清理空间残留
             </Button>
-          </div>
-        </div>
-
-        <div className="mt-5 flex min-w-0 flex-wrap items-center gap-3">
+          </>
+        }
+      >
+        <div className="flex min-w-0 flex-wrap items-center gap-3">
           <Select value={accountId} onValueChange={changeAccount} disabled={noAccount}>
             <SelectTrigger
               aria-label="选择账号"
@@ -274,7 +271,7 @@ export default function SessionManagerPage() {
             </TabsList>
           </Tabs>
         </div>
-      </header>
+      </PageHeader>
 
       <div className="mb-4 flex flex-wrap items-center gap-3">
         <Tabs value={cwdFilter} onValueChange={(value) => setCwdFilter(value as CwdFilter)}>
@@ -373,6 +370,6 @@ export default function SessionManagerPage() {
         }
         onCleaned={() => void load()}
       />
-    </div>
+    </PageContainer>
   );
 }

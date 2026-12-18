@@ -18,6 +18,7 @@ import { AccountInfoDialog } from "@/components/account-info-dialog";
 import { JetbrainsSwitchDialog } from "@/components/jetbrains-switch-dialog";
 import { CodebuddyIdeSwitchAccountDialog } from "@/components/codebuddy-ide-switch-account-dialog";
 import { DemoAction } from "@/components/demo-action";
+import { PageContainer, PageHeader } from "@/components/page-layout";
 import {
   CodeBuddyAiIdeMark,
   CodeBuddyCnIdeMark,
@@ -828,27 +829,12 @@ export default function AccountsPage() {
     : "未接入";
   const codebuddyUsesSettingsEnv = codebuddyCli?.authMode === "settings-env";
   return (
-    <div className="mx-auto w-full max-w-[1180px] px-6 py-8 sm:px-8 sm:py-9">
-      <header className="mb-6">
-        <div className="flex items-start justify-between gap-4">
-          <div className="min-w-0">
-            <h1 className="text-[28px] font-semibold tracking-tight">账号管理</h1>
-            <p className="mt-2 text-sm leading-6 text-muted-foreground">
-              统一管理 WorkBuddy、CodeBuddy IDE、CodeBuddy CLI 与 VS Code CodeBuddy 插件账号、积分和签到状态。
-            </p>
-            <Tabs
-              className="mt-4 gap-0"
-              value={variant}
-              onValueChange={(value) => setVariant(normalizeVariant(value))}
-            >
-              <TabsList aria-label="WorkBuddy 档位">
-                <TabsTrigger value="cn">国内版</TabsTrigger>
-                <TabsTrigger value="ai">国际版</TabsTrigger>
-              </TabsList>
-            </Tabs>
-          </div>
-          <div className="flex shrink-0 items-center gap-4 pt-1">
-            <div className="flex items-center gap-2.5">
+    <PageContainer>
+      <PageHeader
+        title="账号管理"
+        description="统一管理 WorkBuddy、CodeBuddy IDE、CodeBuddy CLI 与 VS Code CodeBuddy 插件账号、积分和签到状态。"
+        actions={
+          <div className="flex items-center gap-2.5">
 {enabledTools.workbuddy && (
               <span className="group relative inline-flex cursor-default">
                 <span
@@ -933,10 +919,20 @@ export default function AccountsPage() {
                 </span>
               </span>
             )}
-            </div>
           </div>
-        </div>
-      </header>
+        }
+      >
+        <Tabs
+          className="gap-0"
+          value={variant}
+          onValueChange={(value) => setVariant(normalizeVariant(value))}
+        >
+          <TabsList aria-label="WorkBuddy 档位">
+            <TabsTrigger value="cn">国内版</TabsTrigger>
+            <TabsTrigger value="ai">国际版</TabsTrigger>
+          </TabsList>
+        </Tabs>
+      </PageHeader>
 
       <div className="relative mb-6 overflow-visible rounded-2xl border border-border bg-muted/30 px-5 py-5 shadow-[0_6px_20px_rgba(15,23,42,.025)]">
         <div className="pointer-events-none absolute inset-0 overflow-hidden rounded-2xl">
@@ -1303,6 +1299,6 @@ export default function AccountsPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
-    </div>
+    </PageContainer>
   );
 }

@@ -22,6 +22,7 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { DemoAction } from "@/components/demo-action";
+import { PageContainer, PageHeader } from "@/components/page-layout";
 import {
   Card,
   CardContent,
@@ -1800,51 +1801,49 @@ export default function CreditStatsPage() {
     viewVariant !== "all" && variantAccountIds !== null && variantAccountIds.size === 0;
 
   return (
-    <div className="mx-auto w-full max-w-[1180px] min-w-0 px-4 py-6 sm:px-8 sm:py-9">
-      <header className="mb-10 flex min-w-0 flex-wrap items-start justify-between gap-4 sm:mb-12">
-        <div className="min-w-0">
-          <h1 className="text-[28px] font-semibold tracking-tight">积分统计</h1>
-          <p className="mt-2 max-w-2xl text-sm leading-6 text-muted-foreground">
-            当前数据更新于 {stats ? formatDateTime(official?.collectedAt ?? stats.generatedAt) : "—"}
-          </p>
-        </div>
-        <div className="flex min-w-0 max-w-full flex-wrap items-center justify-end gap-2">
-          <div
-            className="flex max-w-full flex-wrap gap-1 rounded-lg bg-muted p-1"
-            role="tablist"
-            aria-label="档位筛选"
-          >
-            {VARIANT_VIEW_OPTIONS.map((option) => (
-              <button
-                key={option.key}
-                type="button"
-                role="tab"
-                aria-selected={viewVariant === option.key}
-                className={`cursor-pointer rounded-md px-2.5 py-1.5 text-xs transition-colors ${
-                  viewVariant === option.key
-                    ? "bg-background font-medium text-foreground shadow-sm"
-                    : "text-muted-foreground hover:text-foreground"
-                }`}
-                onClick={() => setViewVariant(option.key)}
-              >
-                {option.label}
-              </button>
-            ))}
-          </div>
-          <DemoAction>
-            <Button
-              className="shrink-0"
-              variant="outline"
-              size="sm"
-              onClick={() => void load(true)}
-              disabled={loading}
+    <PageContainer>
+      <PageHeader
+        title="积分统计"
+        description={<>当前数据更新于 {stats ? formatDateTime(official?.collectedAt ?? stats.generatedAt) : "—"}</>}
+        actions={
+          <>
+            <div
+              className="flex max-w-full flex-wrap gap-1 rounded-lg bg-muted p-1"
+              role="tablist"
+              aria-label="档位筛选"
             >
-              {loading ? <Loader2 className="animate-spin" /> : <RefreshCw />}
-              刷新统计
-            </Button>
-          </DemoAction>
-        </div>
-      </header>
+              {VARIANT_VIEW_OPTIONS.map((option) => (
+                <button
+                  key={option.key}
+                  type="button"
+                  role="tab"
+                  aria-selected={viewVariant === option.key}
+                  className={`cursor-pointer rounded-md px-2.5 py-1.5 text-xs transition-colors ${
+                    viewVariant === option.key
+                      ? "bg-background font-medium text-foreground shadow-sm"
+                      : "text-muted-foreground hover:text-foreground"
+                  }`}
+                  onClick={() => setViewVariant(option.key)}
+                >
+                  {option.label}
+                </button>
+              ))}
+            </div>
+            <DemoAction>
+              <Button
+                className="shrink-0"
+                variant="outline"
+                size="sm"
+                onClick={() => void load(true)}
+                disabled={loading}
+              >
+                {loading ? <Loader2 className="animate-spin" /> : <RefreshCw />}
+                刷新统计
+              </Button>
+            </DemoAction>
+          </>
+        }
+      />
 
       {error && (
         <Alert variant="destructive" className="mb-5">
@@ -1971,6 +1970,6 @@ export default function CreditStatsPage() {
           暂无统计数据，请点击刷新重试。
         </div>
       )}
-    </div>
+    </PageContainer>
   );
 }

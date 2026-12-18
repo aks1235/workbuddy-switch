@@ -4,6 +4,7 @@ import { toast } from "sonner";
 
 import { CodeBuddyCnIdeMark, VscodeExtMark, WorkBuddyAiMark, WorkBuddyMark } from "@/components/product-marks";
 import { DemoAction } from "@/components/demo-action";
+import { PageContainer, PageHeader } from "@/components/page-layout";
 import { GroupDetailPanel } from "@/components/session-group-detail";
 import { SessionTreeList } from "@/components/session-tree";
 import { Button } from "@/components/ui/button";
@@ -549,20 +550,19 @@ export default function SessionsPage() {
     .filter((value) => value === 1 || value === pageCount || Math.abs(value - currentPage) <= 1);
 
   return (
-    <div data-detail-mode={detailMode} className="mx-auto w-full max-w-[1180px] min-w-0 px-6 py-8 sm:px-8 sm:py-9">
+    <PageContainer data-detail-mode={detailMode}>
       <div ref={rootRef} className="flex min-w-0 flex-col">
-        <header className="mb-6">
-          <div className="flex min-w-0 flex-wrap items-start justify-between gap-4">
-            <div className="min-w-0">
-              <h1 className="text-[28px] font-semibold tracking-tight">关联会话</h1>
-              <p className="mt-2 max-w-2xl text-sm leading-6 text-muted-foreground">统一管理各账号下的会话副本，按需复制或同步。</p>
-            </div>
-            <div className="flex max-w-full flex-wrap items-center justify-end gap-2">
+        <PageHeader
+          title="关联会话"
+          description="统一管理各账号下的会话副本，按需复制或同步。"
+          actions={
+            <>
               <Button variant="outline" size="sm" className="shrink-0" onClick={() => void (selectedGroupId ? reloadSelectedGroup() : reloadGroups())} disabled={loading || refreshing || detailLoading}><RefreshCw className={loading || refreshing ? "animate-spin" : undefined} />刷新</Button>
               <AddLinkedSessionDialog client={client} disabled={loading} onDone={() => void (selectedGroupId ? reloadSelectedGroup() : reloadGroups())} requestRestartConfirm={(actionLabel, run) => setRestartPrompt({ actionLabel, run })} />
-            </div>
-          </div>
-          <Tabs value={client} onValueChange={changeClient} className="mt-4">
+            </>
+          }
+        >
+          <Tabs value={client} onValueChange={changeClient}>
             <TabsList aria-label="会话客户端" className="grid h-auto w-full grid-cols-[repeat(auto-fit,minmax(160px,1fr))] gap-2 bg-transparent p-0">
               {CLIENTS.map((item) => <TabsTrigger key={item.id} value={item.id} className="relative h-auto min-w-0 justify-start gap-3 rounded-lg border border-border bg-background px-3 py-4 text-left hover:border-brand/50 data-[state=active]:border-brand data-[state=active]:bg-brand/5 data-[state=active]:shadow-sm">
                 <ClientMark client={item.id} />
@@ -571,7 +571,7 @@ export default function SessionsPage() {
               </TabsTrigger>)}
             </TabsList>
           </Tabs>
-        </header>
+        </PageHeader>
         <section aria-labelledby="session-groups-title" className="min-w-0">
           <div className="mb-4 flex flex-wrap items-center gap-2">
             <h2 id="session-groups-title" className="text-base font-semibold tracking-tight">{CLIENTS.find((item) => item.id === client)?.title} 会话</h2>
@@ -632,7 +632,7 @@ export default function SessionsPage() {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
-    </div>
+    </PageContainer>
   );
 }
 
