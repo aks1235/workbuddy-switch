@@ -18,7 +18,7 @@ use crate::modules::config::{
     save_travel_cache, with_travel_cache_lock, RunFlagGuard, TRAVEL_API_PREFIX,
     WORKBUDDY_API_ENDPOINT,
 };
-use crate::modules::refresh::{ensure_fresh_token, refresh_account_token};
+use crate::modules::refresh::{self, ensure_fresh_token, refresh_account_token};
 
 static TRAVEL_RUNNING: AtomicBool = AtomicBool::new(false);
 static TRAVEL_CLAIM_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -111,16 +111,26 @@ async fn travel_request(path: &str, method: &str, body: Option<Value>, account: 
     let url = format!("{WORKBUDDY_API_ENDPOINT}{path}");
     let headers = build_travel_headers(account);
     let mut resp = http_request(&url, method, body.clone(), Some(&headers)).await;
-    if is_unauthorized(&resp)
-        && !account
+    if is_unauthorized(&resp) {
+        // 先吸收账号库 / 活跃 `.info` 里可能已经更新的明文凭据直接重试。
+        let retry_account = refresh::adopt_live_plain_tokens(account);
+        if refresh::auth_tokens_differ(account, &retry_account) {
+            let headers = build_travel_headers(&retry_account);
+            resp = http_request(&url, method, body.clone(), Some(&headers)).await;
+            if !is_unauthorized(&resp) {
+                return resp;
+            }
+        }
+        if !retry_account
             .get("refresh_token")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .is_empty()
-    {
-        let refreshed = refresh_account_token(account.clone()).await;
-        let headers = build_travel_headers(&refreshed);
-        resp = http_request(&url, method, body, Some(&headers)).await;
+        {
+            let refreshed = refresh_account_token(retry_account).await;
+            let headers = build_travel_headers(&refreshed);
+            resp = http_request(&url, method, body, Some(&headers)).await;
+        }
     }
     resp
 }

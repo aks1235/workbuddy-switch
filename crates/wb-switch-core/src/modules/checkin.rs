@@ -35,7 +35,7 @@ use crate::modules::config::{
     add_checkin_log, http_request, is_route_missing, load_checkin_config, load_checkin_logs,
     now_ms, parse_clock, RunFlagGuard, CHECKIN_API_PREFIX,
 };
-use crate::modules::refresh::{ensure_fresh_token, refresh_account_token};
+use crate::modules::refresh::{self, ensure_fresh_token, refresh_account_token};
 use crate::modules::variant::WbVariant;
 
 static CHECKIN_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -151,16 +151,27 @@ async fn checkin_request_once(path: &str, account: &Value, variant: WbVariant) -
     if skips_refresh_before_retry(variant, &resp) {
         return resp;
     }
-    if is_unauthorized(&resp)
-        && !account
+    if is_unauthorized(&resp) {
+        // 先吸收账号库 / 活跃 `.info` 里可能已经更新的明文凭据直接重试，
+        // 避免在 WorkBuddy 刚刷新过同一 token 链时再轮换一次。
+        let retry_account = refresh::adopt_live_plain_tokens(account);
+        if refresh::auth_tokens_differ(account, &retry_account) {
+            let headers = build_auth_headers(&retry_account);
+            resp = http_request(&url, "POST", Some(json!({})), Some(&headers)).await;
+            if !is_unauthorized(&resp) {
+                return resp;
+            }
+        }
+        if !retry_account
             .get("refresh_token")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .is_empty()
-    {
-        let refreshed = refresh_account_token(account.clone()).await;
-        let headers = build_auth_headers(&refreshed);
-        resp = http_request(&url, "POST", Some(json!({})), Some(&headers)).await;
+        {
+            let refreshed = refresh_account_token(retry_account).await;
+            let headers = build_auth_headers(&refreshed);
+            resp = http_request(&url, "POST", Some(json!({})), Some(&headers)).await;
+        }
     }
     resp
 }

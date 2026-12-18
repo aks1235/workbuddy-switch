@@ -17,7 +17,7 @@ use crate::modules::config::{
     WORKBUDDY_API_ENDPOINT,
 };
 use crate::modules::credit_usage;
-use crate::modules::refresh::{ensure_fresh_token, refresh_account_token};
+use crate::modules::refresh::{self, ensure_fresh_token, refresh_account_token};
 use crate::modules::variant::WbVariant;
 
 /// 旧资源接口路径后缀（按档位生成完整候选，见 `WbVariant::billing_paths`）。
@@ -384,15 +384,27 @@ pub async fn authenticated_post(account: &Value, url: &str, body: Value) -> Valu
     let mut working_account = ensure_fresh_token(account.clone(), &config).await;
     let mut response = post_with_account(&working_account, url, body.clone()).await;
 
-    if is_unauthorized(&response)
-        && !working_account
+    if is_unauthorized(&response) {
+        // 先吸收账号库 / 活跃 `.info` 里已经更新的明文凭据直接重试，避免重复轮换。
+        let synced = refresh::adopt_live_plain_tokens(&working_account);
+        if refresh::auth_tokens_differ(&working_account, &synced) {
+            working_account = synced;
+            response = post_with_account(&working_account, url, body.clone()).await;
+            if !is_unauthorized(&response) {
+                return response;
+            }
+        } else {
+            working_account = synced;
+        }
+        if !working_account
             .get("refresh_token")
             .and_then(|value| value.as_str())
             .unwrap_or("")
             .is_empty()
-    {
-        working_account = refresh_account_token(working_account).await;
-        response = post_with_account(&working_account, url, body).await;
+        {
+            working_account = refresh_account_token(working_account).await;
+            response = post_with_account(&working_account, url, body).await;
+        }
     }
 
     response
@@ -542,7 +554,7 @@ async fn retry_new_response_if_unauthorized(
 /// 然后仅重试该分支，避免三个 future 同时刷新并覆盖账号库中的 token。
 async fn fetch_new_resource_responses(account: &Value) -> NewResourceResponses {
     let config = load_checkin_config();
-    let working_account = ensure_fresh_token(account.clone(), &config).await;
+    let mut working_account = ensure_fresh_token(account.clone(), &config).await;
     // 路径候选按档位生成（国际版先 /billing/meter/... 再回落 /v2/billing/meter/...）。
     let variant = variant_of(&working_account);
     let summary_paths = variant.billing_paths(RESOURCE_SUMMARY_PATH);
@@ -551,7 +563,7 @@ async fn fetch_new_resource_responses(account: &Value) -> NewResourceResponses {
     let summary_body = json!({});
     let paid_body = paid_packages_body();
     let free_body = free_packages_body();
-    let (summary, paid, free) = tokio::join!(
+    let (mut summary, mut paid, mut free) = tokio::join!(
         post_with_fallback(&working_account, &summary_paths, summary_body.clone()),
         post_with_fallback(&working_account, &paid_paths, paid_body.clone()),
         post_with_fallback(&working_account, &free_paths, free_body.clone()),
@@ -565,6 +577,46 @@ async fn fetch_new_resource_responses(account: &Value) -> NewResourceResponses {
             free,
             refresh_attempted: false,
         };
+    }
+
+    // 若账号库 / 活跃 `.info` 已有更新的明文凭据，先直接重试一次，不必刷新轮换。
+    let synced = refresh::adopt_live_plain_tokens(&working_account);
+    if refresh::auth_tokens_differ(&working_account, &synced) {
+        working_account = synced;
+        let (retry_summary, retry_paid, retry_free) = tokio::join!(
+            retry_new_response_if_unauthorized(
+                &working_account,
+                summary.clone(),
+                &summary_paths,
+                summary_body.clone(),
+            ),
+            retry_new_response_if_unauthorized(
+                &working_account,
+                paid.clone(),
+                &paid_paths,
+                paid_body.clone(),
+            ),
+            retry_new_response_if_unauthorized(
+                &working_account,
+                free.clone(),
+                &free_paths,
+                free_body.clone(),
+            ),
+        );
+        summary = retry_summary;
+        paid = retry_paid;
+        free = retry_free;
+        if !(is_unauthorized(&summary) || is_unauthorized(&paid) || is_unauthorized(&free)) {
+            return NewResourceResponses {
+                account: working_account,
+                summary,
+                paid,
+                free,
+                refresh_attempted: false,
+            };
+        }
+    } else {
+        working_account = synced;
     }
 
     let can_refresh = working_account
@@ -813,18 +865,26 @@ pub async fn get_credit_expiry(account: &Value) -> Value {
     // 发起第二次刷新并把刚落盘的新 token 覆盖成失效状态。
     let mut fallback_account = responses.account;
     let mut response = fetch_legacy_user_resource(&fallback_account).await;
-    if is_unauthorized(&response)
-        && !responses.refresh_attempted
-        && !fallback_account
-            .get("refresh_token")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .is_empty()
-    {
-        // 新接口没有触发过 401 刷新时，仍保留旧接口原有的一次重试能力；
-        // 若新接口已刷新过，则禁止这里再次刷新，保证一次查询最多一次 401 refresh。
-        fallback_account = refresh_account_token(fallback_account).await;
-        response = fetch_legacy_user_resource(&fallback_account).await;
+    if is_unauthorized(&response) && !responses.refresh_attempted {
+        let synced = refresh::adopt_live_plain_tokens(&fallback_account);
+        if refresh::auth_tokens_differ(&fallback_account, &synced) {
+            fallback_account = synced;
+            response = fetch_legacy_user_resource(&fallback_account).await;
+        } else {
+            fallback_account = synced;
+        }
+        if is_unauthorized(&response)
+            && !fallback_account
+                .get("refresh_token")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .is_empty()
+        {
+            // 新接口没有触发过 401 刷新时，仍保留旧接口原有的一次重试能力；
+            // 若新接口已刷新过，则禁止这里再次刷新，保证一次查询最多一次 401 refresh。
+            fallback_account = refresh_account_token(fallback_account).await;
+            response = fetch_legacy_user_resource(&fallback_account).await;
+        }
     }
     legacy_credit_result(account, &response, now)
 }
@@ -837,15 +897,24 @@ async fn fetch_legacy_credit(account: &Value, now: i64) -> Value {
     let config = load_checkin_config();
     let mut working_account = ensure_fresh_token(account.clone(), &config).await;
     let mut response = fetch_legacy_user_resource(&working_account).await;
-    if is_unauthorized(&response)
-        && !working_account
-            .get("refresh_token")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .is_empty()
-    {
-        working_account = refresh_account_token(working_account).await;
-        response = fetch_legacy_user_resource(&working_account).await;
+    if is_unauthorized(&response) {
+        let synced = refresh::adopt_live_plain_tokens(&working_account);
+        if refresh::auth_tokens_differ(&working_account, &synced) {
+            working_account = synced;
+            response = fetch_legacy_user_resource(&working_account).await;
+        } else {
+            working_account = synced;
+        }
+        if is_unauthorized(&response)
+            && !working_account
+                .get("refresh_token")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .is_empty()
+        {
+            working_account = refresh_account_token(working_account).await;
+            response = fetch_legacy_user_resource(&working_account).await;
+        }
     }
     legacy_credit_result(account, &response, now)
 }

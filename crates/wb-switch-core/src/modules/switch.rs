@@ -154,7 +154,7 @@ pub fn switch_account(
     };
 
     progress("开始切换账号…");
-    let acc =
+    let mut acc =
         account::find_account(account_id).ok_or_else(|| format!("账号不存在: {account_id}"))?;
     // 档位以账号自身为准：签名里的参数无法表达「用 A 档位操作 B 档位账号」。
     let variant = account::variant_of(&acc);
@@ -269,6 +269,19 @@ pub fn switch_account(
         );
         copy_report = copy;
         sync_report = sync;
+    }
+    // 覆盖 `.info` 前先保存当前活跃账号的官方登录态快照（含 WorkBuddy 自己刷新出的
+    // 加密信封），切回该账号时才能原样恢复，而不是用账号库里的旧明文 token 覆盖。
+    if let Some(snapshot) = auth_file::live_auth_snapshot(variant) {
+        if let Some(uid) = auth_file::snapshot_account_uid(&snapshot) {
+            if let Err(error) = account::record_workbuddy_auth_snapshot(&uid, &snapshot) {
+                eprintln!("[switch] 保存当前 WorkBuddy 登录态快照失败（uid={uid}）：{error}");
+            }
+        }
+    }
+    // 重新读取目标账号，纳入刚刚保存的快照（同账号原位切换时避免写回更旧的快照）。
+    if let Some(latest) = account::find_account(account_id) {
+        acc = latest;
     }
     progress("正在写入认证文件…");
     auth_file::write_account_to_auth_file(&acc, variant)?;

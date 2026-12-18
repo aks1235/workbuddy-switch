@@ -276,8 +276,8 @@ pub fn upsert_collected_account(accounts: &mut Vec<Value>, mut collected: Value)
                 }
             }
         }
-        // 本地展示字段（备注 / 显示选择）不来自官方采集：采集结果缺失时保留已有值。
-        for key in ["note", "displayField"] {
+        // 本地展示字段（备注 / 显示选择）与官方登录态快照不来自官方采集：采集结果缺失时保留已有值。
+        for key in ["note", "displayField", "workbuddy_auth"] {
             if collected.get(key).is_none() {
                 if let Some(v) = existing.get(key) {
                     collected[key] = v.clone();
@@ -329,6 +329,88 @@ pub fn upsert_account(updated: &Value) -> std::io::Result<()> {
     let mut accounts = load_accounts();
     upsert_account_in(&mut accounts, updated);
     save_accounts(&accounts)
+}
+
+/// 按指定账号库路径覆盖写入并返回落盘后的最新记录（刷新核心逻辑与单测注入路径用）。
+pub(crate) fn upsert_account_at(path: &Path, updated: &Value) -> std::io::Result<Value> {
+    let mut accounts = load_accounts_from_path(path);
+    upsert_account_in(&mut accounts, updated);
+    save_accounts_to_path(path, &accounts)?;
+    let id = get_str(updated, "id");
+    let uid = get_str(updated, "uid");
+    Ok(accounts
+        .iter()
+        .rev()
+        .find(|account| {
+            id.as_deref()
+                .is_some_and(|id| get_str(account, "id").as_deref() == Some(id))
+                || uid
+                    .as_deref()
+                    .is_some_and(|uid| get_str(account, "uid").as_deref() == Some(uid))
+        })
+        .cloned()
+        .unwrap_or_else(|| updated.clone()))
+}
+
+fn account_timestamp(acc: &Value, keys: &[&str]) -> Option<i64> {
+    keys.iter().find_map(|key| match acc.get(*key) {
+        Some(Value::Number(n)) => n.as_i64(),
+        Some(Value::String(s)) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    })
+}
+
+/// 把活跃 `.info` 的官方登录态快照保存到对应账号，并在快照更新时同步其中的明文凭据。
+///
+/// 官方快照（可能含 WorkBuddy 刷新后的加密信封）单独存放在 `workbuddy_auth`，与给
+/// 本 App 签到 / 积分使用的明文凭据分开；只有快照时间不早于账号库凭据时间时才采用
+/// 明文 token，避免旧快照覆盖刚通过 OAuth 重新登录得到的明文凭据。
+pub fn record_workbuddy_auth_snapshot_at(
+    accounts_path: &Path,
+    uid: &str,
+    snapshot: &Value,
+) -> Result<bool, String> {
+    let uid = uid.trim();
+    if uid.is_empty() || !snapshot.is_object() {
+        return Ok(false);
+    }
+    if crate::modules::auth_file::snapshot_account_uid(snapshot).as_deref() != Some(uid) {
+        return Ok(false);
+    }
+    let mut accounts = load_accounts_from_path(accounts_path);
+    let Some(index) = accounts
+        .iter()
+        .position(|account| get_str(account, "uid").as_deref() == Some(uid))
+    else {
+        return Ok(false);
+    };
+    let mut updated = accounts[index].clone();
+    let snap_time =
+        crate::modules::auth_file::snapshot_last_refresh_time(snapshot).unwrap_or_default();
+    let existing_snapshot_time = updated
+        .get("workbuddy_auth")
+        .and_then(crate::modules::auth_file::snapshot_last_refresh_time)
+        .unwrap_or_default();
+    if snap_time >= existing_snapshot_time && updated.get("workbuddy_auth") != Some(snapshot) {
+        updated["workbuddy_auth"] = snapshot.clone();
+    }
+    let local_time = account_timestamp(&updated, &["refreshedAt", "createdAt"]).unwrap_or_default();
+    if snap_time >= local_time {
+        if let Some(tokens) = crate::modules::auth_file::plain_tokens_from_auth_snapshot(snapshot) {
+            crate::modules::auth_file::apply_plain_auth_tokens(&mut updated, &tokens);
+        }
+    }
+    if updated == accounts[index] {
+        return Ok(false);
+    }
+    accounts[index] = updated;
+    save_accounts_to_path(accounts_path, &accounts).map_err(|error| error.to_string())?;
+    Ok(true)
+}
+
+/// 把当前生效的官方登录态快照按 uid 保存到默认账号库。
+pub fn record_workbuddy_auth_snapshot(uid: &str, snapshot: &Value) -> Result<bool, String> {
+    record_workbuddy_auth_snapshot_at(&accounts_file(), uid, snapshot)
 }
 
 /// 备注长度上限（字符数），与前端输入框 maxLength 保持一致。
@@ -425,9 +507,10 @@ fn upsert_account_in(accounts: &mut Vec<Value>, updated: &Value) {
     if let Some(index) = matched_index {
         let mut next = updated.clone();
         inherit_existing_variant(&accounts[index], &mut next);
-        // 本地展示字段（备注 / 显示选择）不从官方数据来：updated 缺失时保留已有值。
+        // 本地展示字段（备注 / 显示选择）不从官方数据来：updated 缺失时保留已有值；
+        // 官方登录态快照同样不在刷新对象里携带，不能让一次 token 刷新把它冲掉。
         if let Some(obj) = next.as_object_mut() {
-            for key in ["note", "displayField"] {
+            for key in ["note", "displayField", "workbuddy_auth"] {
                 if !obj.contains_key(key) {
                     if let Some(v) = accounts[index].get(key) {
                         obj.insert(key.to_string(), v.clone());
@@ -1178,6 +1261,62 @@ mod tests {
         upsert_account_in(&mut accounts, &refreshed);
         assert_eq!(accounts[0]["note"], "工作号");
         assert_eq!(accounts[0]["displayField"], "phone");
+    }
+
+    #[test]
+    fn workbuddy_auth_snapshot_record_preserves_plaintext_until_plain_update() {
+        let root = std::env::temp_dir().join(format!(
+            "wb-switch-account-snapshot-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("accounts.json");
+        let mut existing = account("a-1", Some("uid-1"), "小明", None);
+        existing["variant"] = json!("cn");
+        existing["note"] = json!("工作号");
+        existing["access_token"] = json!("plain-at");
+        existing["refresh_token"] = json!("plain-rt");
+        existing["refreshedAt"] = json!(1000);
+        save_accounts_to_path(&path, &[existing]).unwrap();
+
+        // WorkBuddy 自己刷新出的加密信封快照单独保存，不改写明文凭据。
+        let encrypted = json!({
+            "account": {"uid": "uid-1", "nickname": "User"},
+            "auth": {
+                "accessToken": {"$wbEncrypted": 1, "envelope": "enc-at"},
+                "refreshToken": {"$wbEncrypted": 1, "envelope": "enc-rt"},
+                "lastRefreshTime": 2000
+            }
+        });
+        assert!(record_workbuddy_auth_snapshot_at(&path, "uid-1", &encrypted).unwrap());
+        let saved = load_accounts_from_path(&path);
+        assert_eq!(saved[0]["workbuddy_auth"], encrypted);
+        assert_eq!(saved[0]["access_token"], "plain-at");
+        assert_eq!(saved[0]["refresh_token"], "plain-rt");
+        assert_eq!(saved[0]["note"], "工作号");
+
+        // 更新的明文快照（同 uid）才同步账号库明文凭据，并保留展示字段。
+        let plain = json!({
+            "account": {"uid": "uid-1", "nickname": "User"},
+            "auth": {
+                "accessToken": "new-at",
+                "refreshToken": "new-rt",
+                "lastRefreshTime": 3000,
+                "expiresAt": 3_603_000
+            }
+        });
+        assert!(record_workbuddy_auth_snapshot_at(&path, "uid-1", &plain).unwrap());
+        let saved = load_accounts_from_path(&path);
+        assert_eq!(saved[0]["workbuddy_auth"], plain);
+        assert_eq!(saved[0]["access_token"], "new-at");
+        assert_eq!(saved[0]["refresh_token"], "new-rt");
+        assert_eq!(saved[0]["refreshedAt"], 3000);
+        assert_eq!(saved[0]["note"], "工作号");
+
+        // uid 不匹配的快照不写入。
+        assert!(!record_workbuddy_auth_snapshot_at(&path, "uid-2", &plain).unwrap());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
