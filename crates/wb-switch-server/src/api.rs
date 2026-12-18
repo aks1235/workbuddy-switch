@@ -522,7 +522,7 @@ async fn api_codebuddy_ide_status() -> Response {
     json_ok(codebuddy_ide::status())
 }
 
-/// POST /api/codebuddy-ide/switch —— 注入凭证到 CodeBuddy IDE（国际版），可选复制 / 同步会话。
+/// POST /api/codebuddy-ide/switch —— 注入凭据到 CodeBuddy IDE（国际版），可选复制 / 同步会话。
 ///
 /// `copySessions` / `syncSelections` 与国内版（`/api/codebuddy-cn-ide/switch`）同形：
 /// 任一条目非法即整包拒绝，两者都为空时行为与纯切换逐字一致。

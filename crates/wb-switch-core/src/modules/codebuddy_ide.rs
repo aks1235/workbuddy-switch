@@ -1127,7 +1127,7 @@ pub(crate) fn inject_session_and_finish(
         "message": if restart {
             format!("已切换 CodeBuddy IDE 到 {} 并重启", account::account_display_name(acc))
         } else {
-            format!("已写入 CodeBuddy IDE 凭证（{}）；请手动重启 CodeBuddy 生效", account::account_display_name(acc))
+            format!("已写入 CodeBuddy IDE 凭据（{}）；请手动重启 CodeBuddy 生效", account::account_display_name(acc))
         },
     }))
 }

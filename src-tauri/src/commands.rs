@@ -142,7 +142,7 @@ pub async fn get_codebuddy_cn_ide_status() -> Result<Value, String> {
         .map_err(|error| format!("查询 CodeBuddy IDE 状态失败: {error}"))
 }
 
-/// POST /api/codebuddy-cn-ide/switch —— 注入凭证并可选重启 CodeBuddy CN IDE。
+/// POST /api/codebuddy-cn-ide/switch —— 注入凭据并可选重启 CodeBuddy CN IDE。
 ///
 /// `copySessions` 非空时，切换前先把勾选的会话复制到目标账号（默认沿用会话 id，
 /// 目标已有同 id 时才重随机）并登记关联；`syncSelections` 非空时，再把关联会话的
@@ -245,7 +245,7 @@ pub async fn list_vscode_sessions() -> Result<Value, String> {
     .map_err(|error| format!("列出 VS Code CodeBuddy 插件会话失败: {error}"))
 }
 
-/// POST /api/vscode-ext/switch —— 注入凭证到 VS Code CodeBuddy 扩展。
+/// POST /api/vscode-ext/switch —— 注入凭据到 VS Code CodeBuddy 扩展。
 ///
 /// `copySessions` 非空时，切换前先把勾选的会话复制到目标账号（新 id，加法）并登记关联；
 /// `syncSelections` 非空时，再把关联会话的新增内容同步过去（只同步不复制同样可用）。
@@ -321,7 +321,7 @@ pub async fn get_jetbrains_status() -> Result<Value, String> {
         .map_err(|error| format!("查询 JetBrains IDE 状态失败: {error}"))
 }
 
-/// POST /api/jetbrains/switch —— 注入凭证到 JetBrains IDE 的 CodeBuddy 插件。
+/// POST /api/jetbrains/switch —— 注入凭据到 JetBrains IDE 的 CodeBuddy 插件。
 ///
 /// `restart` 缺省 true：IDE 正在运行时由后端「优雅退出 → 写入 → 重新打开」，
 /// 传 false 则退回「请先完全退出 IDE」的手动模式。
@@ -356,7 +356,7 @@ pub async fn detect_jetbrains_account() -> Result<Value, String> {
         .map_err(|e| e.to_string())?
 }
 
-/// POST /api/codebuddy-ide/switch —— 注入凭证到 CodeBuddy IDE（国际版），可选复制 / 同步会话。
+/// POST /api/codebuddy-ide/switch —— 注入凭据到 CodeBuddy IDE（国际版），可选复制 / 同步会话。
 ///
 /// `copySessions` 非空时，切换前先把勾选的会话复制到目标账号（默认沿用会话 id，
 /// 目标已有同 id 时才重随机）并登记关联；`syncSelections` 非空时，再把关联会话的

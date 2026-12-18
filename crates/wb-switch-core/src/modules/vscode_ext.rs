@@ -694,13 +694,13 @@ fn describe_inject_error(err: String) -> String {
 fn switch_message(name: &str, restarted: bool, relaunch_error: Option<&str>) -> String {
     match (restarted, relaunch_error) {
         (true, _) => {
-            format!("已写入 VS Code CodeBuddy 插件凭证（{name}），VS Code 已重新打开。")
+            format!("已写入 VS Code CodeBuddy 插件凭据（{name}），VS Code 已重新打开。")
         }
         (false, Some(err)) => format!(
-            "已写入 VS Code CodeBuddy 插件凭证（{name}），但自动重新打开 VS Code 失败：{err}；请手动打开 VS Code 生效。"
+            "已写入 VS Code CodeBuddy 插件凭据（{name}），但自动重新打开 VS Code 失败：{err}；请手动打开 VS Code 生效。"
         ),
         (false, None) => {
-            format!("已写入 VS Code CodeBuddy 插件凭证（{name}）；请打开 VS Code 生效。")
+            format!("已写入 VS Code CodeBuddy 插件凭据（{name}）；请打开 VS Code 生效。")
         }
     }
 }

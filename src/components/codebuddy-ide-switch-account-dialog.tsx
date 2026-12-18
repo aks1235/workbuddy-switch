@@ -290,13 +290,13 @@ export function CodebuddyIdeSwitchAccountDialog({ open, onOpenChange, account, v
         icon: <RefreshCw className="size-4" />,
         title: "将自动关闭并重开 CodeBuddy IDE",
         description:
-          "将先关闭 CodeBuddy IDE（未保存内容由 IDE 自身提示保护），写入凭证后自动重新打开。",
+          "将先关闭 CodeBuddy IDE（未保存内容由 IDE 自身提示保护），写入凭据后自动重新打开。",
         warning: false,
       }
     : {
         icon: <CircleCheck className="size-4" />,
         title: "CodeBuddy IDE 未运行，可直接切换",
-        description: "写入凭证后自动打开 CodeBuddy IDE，即为目标账号。",
+        description: "写入凭据后自动打开 CodeBuddy IDE，即为目标账号。",
         warning: false,
       };
 
@@ -379,7 +379,7 @@ export function CodebuddyIdeSwitchAccountDialog({ open, onOpenChange, account, v
                 ? "正在关闭 CodeBuddy IDE 并复制会话…"
                 : syncCount > 0
                   ? "正在关闭 CodeBuddy IDE 并同步会话…"
-                  : "正在关闭 CodeBuddy IDE 并写入凭证…"}
+                  : "正在关闭 CodeBuddy IDE 并写入凭据…"}
             </p>
             <p className="max-w-xs text-center text-xs text-muted-foreground">
               若 IDE 弹出保存提示请先处理（最长等待 60 秒）

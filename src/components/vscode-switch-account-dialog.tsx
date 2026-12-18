@@ -289,7 +289,7 @@ export function VscodeSwitchAccountDialog({ open, onOpenChange, account, vscodeE
           icon: <RefreshCw className="size-4" />,
           title: "将自动关闭并重开 VS Code",
           description:
-            "将先关闭 VS Code（未保存内容由 VS Code 自身提示/热退出保护），写入凭证后自动重新打开。",
+            "将先关闭 VS Code（未保存内容由 VS Code 自身提示/热退出保护），写入凭据后自动重新打开。",
           warning: false,
         }
       : {
@@ -302,7 +302,7 @@ export function VscodeSwitchAccountDialog({ open, onOpenChange, account, vscodeE
     : {
         icon: <CircleCheck className="size-4" />,
         title: "VS Code 未运行，可直接切换",
-        description: "写入凭证后打开 VS Code，插件即为目标账号。",
+        description: "写入凭据后打开 VS Code，插件即为目标账号。",
         warning: false,
       };
 
@@ -384,7 +384,7 @@ export function VscodeSwitchAccountDialog({ open, onOpenChange, account, vscodeE
                 <TooltipContent side="bottom" align="end" className="max-w-xs space-y-1">
                   <div className="font-medium">自动关闭并重开 VS Code</div>
                   <p className="text-muted-foreground">
-                    VS Code 运行时先自动关闭编辑器，写入凭证后再重新打开
+                    VS Code 运行时先自动关闭编辑器，写入凭据后再重新打开
                   </p>
                 </TooltipContent>
               </Tooltip>
@@ -400,7 +400,7 @@ export function VscodeSwitchAccountDialog({ open, onOpenChange, account, vscodeE
             <Loader2 className="size-8 animate-spin text-primary" />
             <p className="text-sm font-medium">
               {autoClose
-                ? "正在关闭 VS Code 并写入凭证…"
+                ? "正在关闭 VS Code 并写入凭据…"
                 : copyCount > 0
                   ? "正在切换并复制会话…"
                   : syncCount > 0

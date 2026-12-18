@@ -425,7 +425,7 @@ fn get_linux_v11_key(app_names: &[&str]) -> Option<[u8; 16]> {
 #[cfg(target_os = "linux")]
 fn linux_v11_key_error(target: &VscodeSafeStorageTarget) -> String {
     format!(
-        "无法从系统密钥环读取「{}」的登录凭证密钥（v11）。请确认 gnome-keyring / KWallet 已启动、登录密钥环已解锁，并先用 {} 手动登录一次。",
+        "无法从系统密钥环读取「{}」的登录凭据密钥（v11）。请确认 gnome-keyring / KWallet 已启动、登录密钥环已解锁，并先用 {} 手动登录一次。",
         target.display_name, target.display_name
     )
 }

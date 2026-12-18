@@ -990,11 +990,11 @@ fn switch_message(
         format!("，目标: {}", written.join("、"))
     };
     match (restarted, relaunch_error) {
-        (true, _) => format!("已写入 JetBrains IDE CodeBuddy 插件凭证（{name}{scope}），IDE 已重新打开。"),
+        (true, _) => format!("已写入 JetBrains IDE CodeBuddy 插件凭据（{name}{scope}），IDE 已重新打开。"),
         (false, Some(err)) => format!(
-            "已写入 JetBrains IDE CodeBuddy 插件凭证（{name}{scope}），但自动重新打开 IDE 失败：{err}；请手动打开 IDE 生效。"
+            "已写入 JetBrains IDE CodeBuddy 插件凭据（{name}{scope}），但自动重新打开 IDE 失败：{err}；请手动打开 IDE 生效。"
         ),
-        (false, None) => format!("已写入 JetBrains IDE CodeBuddy 插件凭证（{name}{scope}）；请打开 IDE 生效。"),
+        (false, None) => format!("已写入 JetBrains IDE CodeBuddy 插件凭据（{name}{scope}）；请打开 IDE 生效。"),
     }
 }
 

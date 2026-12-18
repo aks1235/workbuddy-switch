@@ -63,7 +63,7 @@ export function JetbrainsSwitchDialog({ open, onOpenChange, account, jetbrainsSt
     if (!account || checked.length === 0 || busy) return;
     setBusy(true);
     const toastId = toast.loading("正在切换 JetBrains IDE…", {
-      description: "将注入凭证，运行中的 IDEA / PyCharm 会先退出再自动重开",
+      description: "将注入凭据，运行中的 IDEA / PyCharm 会先退出再自动重开",
     });
     try {
       const result = await api.switchJetbrainsAccount(
