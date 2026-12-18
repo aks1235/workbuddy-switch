@@ -26,7 +26,7 @@ import type {
   TokenStatistics,
   ErrorLogKind,
   GithubConfig,
-  ImportPreviewAccount,
+  ImportPreview,
   ImportResult,
   OAuthPollResult,
   OAuthStartResult,
@@ -530,26 +530,33 @@ export function importLocal(variant?: WbVariant): Promise<{ ok: boolean; account
   return call("import_local", variantArgs(variant));
 }
 
-export function exportAccounts(accountIds: string[]): Promise<{ ok: boolean; accounts: AccountRecord[] }> {
-  return call("export_accounts", { accountIds });
+export function exportAccounts(
+  accountIds: string[],
+  includeTokens = true,
+): Promise<{ ok: boolean; accounts: AccountRecord[] }> {
+  return call("export_accounts", { accountIds, includeTokens });
 }
 
-/** 桌面端：把完整记录写入用户选择的路径（系统保存对话框产物）。 */
+/** 桌面端：把导出记录写入用户选择的路径（系统保存对话框产物）。 */
 export function exportAccountsToPath(
   accountIds: string[],
   path: string,
+  includeTokens = true,
 ): Promise<{ ok: boolean; path: string }> {
-  return call("export_accounts_to_path", { accountIds, path });
+  return call("export_accounts_to_path", { accountIds, path, includeTokens });
 }
 
-export function previewImportAccounts(
-  fileText: string,
-): Promise<{ accounts: ImportPreviewAccount[]; total: number }> {
+export function previewImportAccounts(fileText: string): Promise<ImportPreview> {
   return call("preview_import_accounts", { fileText });
 }
 
-export function importAccounts(fileText: string, indexes: number[]): Promise<ImportResult> {
-  return call("import_accounts", { fileText, indexes });
+/** `includeTokens = false` 时仅更新本机已有账号的展示字段，不覆盖登录凭据。 */
+export function importAccounts(
+  fileText: string,
+  indexes: number[],
+  includeTokens = true,
+): Promise<ImportResult> {
+  return call("import_accounts", { fileText, indexes, includeTokens });
 }
 
 export function switchAccount(args: {

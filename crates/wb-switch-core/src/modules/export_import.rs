@@ -4,11 +4,116 @@
 //! 不依赖文件系统，便于无 UI 环境单测；`export_accounts` / `import_accounts`
 //! 负责读写账号库（`~/.wb-switch/accounts.json`）。
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
-use crate::modules::account;
+use crate::modules::{account, config};
+
+/// 导出记录内附带的来源元数据键：记录导出设备与时间，导入端据此提示跨设备风险。
+/// 仅存在于导出文件中，导入合并前剥离，不进入账号库。
+const BACKUP_META_KEY: &str = "backupMeta";
+const BACKUP_META_VERSION: i64 = 1;
+
+/// 本机设备标识文件：首次导出时生成，供导入端判断备份是否来自其他设备。
+pub fn device_id_file() -> PathBuf {
+    config::store_dir().join("device_id")
+}
+
+fn read_device_id_at(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let id = text.trim();
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return None;
+    }
+    Some(id.to_string())
+}
+
+/// 读取或生成设备标识（写入失败时仍返回新生成的标识，仅本次导出可用）。
+pub fn device_id_at(path: &Path) -> String {
+    if let Some(id) = read_device_id_at(path) {
+        return id;
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, &id);
+    id
+}
+
+/// 给导出记录附上来源元数据（设备标识 + 导出时间 + 版本 + 是否含凭据）。
+fn attach_backup_meta(
+    records: &mut [Value],
+    device_id: &str,
+    exported_at: i64,
+    includes_tokens: bool,
+) {
+    for record in records {
+        if let Some(obj) = record.as_object_mut() {
+            obj.insert(
+                BACKUP_META_KEY.to_string(),
+                json!({
+                    "version": BACKUP_META_VERSION,
+                    "deviceId": device_id,
+                    "exportedAt": exported_at,
+                    "includesTokens": includes_tokens,
+                }),
+            );
+        }
+    }
+}
+
+fn strip_backup_meta(mut item: Value) -> Value {
+    if let Some(obj) = item.as_object_mut() {
+        obj.remove(BACKUP_META_KEY);
+    }
+    item
+}
+
+/// 判断备份来源与当前设备的关系：
+/// - all local：全部带元数据且设备一致；
+/// - other：存在来自其他设备（或本机尚无标识无法确认）的记录；
+/// - unknown：旧版本导出的文件没有元数据。
+///
+/// 混合来源时按 `other` 保守处理。
+fn classify_source_device(records: &[Value], local_device: Option<&str>) -> &'static str {
+    let mut has_meta = false;
+    let mut other = false;
+    for record in records {
+        let Some(device) = record
+            .get(BACKUP_META_KEY)
+            .and_then(|meta| meta.get("deviceId"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        has_meta = true;
+        if local_device != Some(device) {
+            other = true;
+        }
+    }
+    if !has_meta {
+        "unknown"
+    } else if other {
+        "other"
+    } else {
+        "local"
+    }
+}
+
+fn existing_local_uids(accounts: &[Value]) -> HashSet<String> {
+    accounts
+        .iter()
+        .filter_map(|acc| account::get_str(acc, "uid"))
+        .collect()
+}
 
 /// 导入结果计数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -48,22 +153,101 @@ pub fn parse_accounts_json(text: &str) -> Result<Vec<Value>, String> {
 /// 否则会被当作 React 子节点渲染导致整树卸载（issue #100）。
 /// `encrypted` 标记 access_token 为加密信封：可导入，但仅切换可用。
 pub fn preview_accounts(text: &str) -> Result<Value, String> {
+    let local_device = read_device_id_at(&device_id_file());
+    let local_uids = existing_local_uids(&account::load_accounts());
+    preview_accounts_with(text, local_device.as_deref(), &local_uids)
+}
+
+/// 纯函数版本（单测注入本机设备标识与本地已有 uid 集合，不触碰真实状态目录）。
+pub fn preview_accounts_with(
+    text: &str,
+    local_device: Option<&str>,
+    local_uids: &HashSet<String>,
+) -> Result<Value, String> {
     let array = parse_accounts_json(text)?;
+    let source_device = classify_source_device(&array, local_device);
     let items: Vec<Value> = array
         .iter()
         .enumerate()
         .map(|(index, item)| {
+            let uid = account::display_value(item, "uid");
+            let existing = uid.as_str().is_some_and(|uid| local_uids.contains(uid));
             json!({
                 "index": index,
-                "uid": account::display_value(item, "uid"),
+                "uid": uid,
                 "nickname": account::display_value(item, "nickname"),
                 "email": account::display_value(item, "email"),
                 "hasToken": account::secret_value(item, "access_token").is_some(),
                 "encrypted": account::is_envelope(item, "access_token"),
+                "existing": existing,
             })
         })
         .collect();
-    Ok(json!({ "accounts": items, "total": array.len() }))
+    Ok(json!({
+        "accounts": items,
+        "total": array.len(),
+        "sourceDevice": source_device,
+    }))
+}
+
+/// 仅账号信息导出/导入允许携带的展示字段。
+/// 按 uid 合并更新；`variant` 仅用于新建占位账号，不覆盖本机已有账号的档位。
+const METADATA_EXPORT_FIELDS: [&str; 7] = [
+    "nickname",
+    "email",
+    "enterpriseName",
+    "enterpriseId",
+    "note",
+    "displayField",
+    "variant",
+];
+const METADATA_IMPORT_FIELDS: [&str; 6] = [
+    "nickname",
+    "email",
+    "enterpriseName",
+    "enterpriseId",
+    "note",
+    "displayField",
+];
+
+/// 仅账号信息占位账号的 `needs_relogin_reason`：明确提示需要扫码补登录态。
+const METADATA_PLACEHOLDER_REASON: &str = "仅导入账号信息，请扫码登录";
+
+/// 将源记录的标量展示字段复制到目标对象；null / 对象 / 数组跳过，避免加密信封
+/// 或空值覆盖本地展示字段（信封进入前端渲染路径会触发 React error #31）。
+fn copy_metadata_fields(item: &Value, target: &mut serde_json::Map<String, Value>, keys: &[&str]) {
+    for key in keys {
+        let Some(value) = item.get(*key) else {
+            continue;
+        };
+        if value.is_null() || value.is_object() || value.is_array() {
+            continue;
+        }
+        target.insert((*key).to_string(), value.clone());
+    }
+}
+
+/// 生成仅含账号信息的单条导出记录（白名单字段，绝不包含任何凭据 / 登录态 / 时间戳）。
+fn metadata_export_record(record: &Value) -> Result<Value, String> {
+    let uid = account::get_str(record, "uid")
+        .ok_or_else(|| "所选账号缺少 uid，无法仅导出账号信息".to_string())?;
+    let mut obj = serde_json::Map::new();
+    obj.insert("uid".to_string(), Value::String(uid));
+    copy_metadata_fields(record, &mut obj, &METADATA_EXPORT_FIELDS);
+    Ok(Value::Object(obj))
+}
+
+/// 纯函数：按 id 选出导出记录，并可按需剥离全部登录凭据。
+fn prepare_export_records(
+    accounts: &[Value],
+    ids: &[String],
+    include_tokens: bool,
+) -> Result<Vec<Value>, String> {
+    let records = select_export_records(accounts, ids)?;
+    if include_tokens {
+        return Ok(records);
+    }
+    records.iter().map(metadata_export_record).collect()
 }
 
 /// 单条导入记录的合并动作。
@@ -77,12 +261,57 @@ enum MergeOutcome {
     Skipped,
 }
 
+/// 仅导入账号信息：按 uid 更新本机已有账号的展示字段（含备注 / 显示选择），
+/// 不覆盖任何凭据 / 快照 / 时间戳；本机不存在的 uid 新建为待登录占位账号
+/// （无 token、`needs_relogin = true`），待各端扫码登录补全。
+fn merge_metadata_only(accounts: &mut Vec<Value>, item: &Value) -> MergeOutcome {
+    let item = strip_backup_meta(item.clone());
+    let Some(uid) = account::get_str(&item, "uid") else {
+        return MergeOutcome::Skipped;
+    };
+    if let Some(existing) = accounts
+        .iter_mut()
+        .find(|a| account::get_str(a, "uid").as_deref() == Some(uid.as_str()))
+    {
+        let Some(obj) = existing.as_object_mut() else {
+            return MergeOutcome::Skipped;
+        };
+        copy_metadata_fields(&item, obj, &METADATA_IMPORT_FIELDS);
+        return MergeOutcome::Overwritten;
+    }
+    // 本机不存在的账号：只落地展示信息，建立待扫码登录的占位记录。
+    let mut obj = serde_json::Map::new();
+    obj.insert(
+        "id".to_string(),
+        Value::String(uuid::Uuid::new_v4().to_string()),
+    );
+    obj.insert("uid".to_string(), Value::String(uid));
+    copy_metadata_fields(&item, &mut obj, &METADATA_EXPORT_FIELDS);
+    obj.insert("createdAt".to_string(), json!(config::now_ms()));
+    obj.insert("needs_relogin".to_string(), json!(true));
+    obj.insert(
+        "needs_relogin_reason".to_string(),
+        Value::String(METADATA_PLACEHOLDER_REASON.to_string()),
+    );
+    accounts.push(Value::Object(obj));
+    MergeOutcome::Appended
+}
+
 /// 纯函数：把一条导入记录合并进账号列表。
 ///
 /// 按 uid 去重：同 uid 覆盖（保留导入记录原样）；uid 缺失或无法匹配则追加。
 /// 凭据判定与采集口径一致（`account::secret_value`）：非空明文串或
 /// `$wbEncrypted` 加密信封均可入库，缺失 / 空串 / 普通对象跳过。
-fn merge_import_record(accounts: &mut Vec<Value>, item: &Value) -> MergeOutcome {
+/// `include_tokens = false` 时只做展示字段合并（见 `merge_metadata_only`）。
+fn merge_import_record(
+    accounts: &mut Vec<Value>,
+    item: &Value,
+    include_tokens: bool,
+) -> MergeOutcome {
+    if !include_tokens {
+        return merge_metadata_only(accounts, item);
+    }
+    let item = &strip_backup_meta(item.clone());
     if account::secret_value(item, "access_token").is_none() {
         return MergeOutcome::Skipped;
     }
@@ -132,12 +361,24 @@ pub fn merge_import_records(
     text: &str,
     indexes: &[usize],
 ) -> Result<ImportResult, String> {
+    merge_import_records_with(accounts, text, indexes, true)
+}
+
+/// 同 `merge_import_records`，可指定是否导入凭据：`include_tokens = false` 时
+/// 按 uid 更新/新建账号的展示信息（含备注、显示选择），保留本地 token / 快照 / 时间戳；
+/// 本机不存在的账号新建为待扫码登录的占位记录。
+pub fn merge_import_records_with(
+    accounts: &mut Vec<Value>,
+    text: &str,
+    indexes: &[usize],
+    include_tokens: bool,
+) -> Result<ImportResult, String> {
     let array = parse_accounts_json(text)?;
     let mut result = ImportResult::default();
     for &index in indexes {
         match array.get(index) {
             None => result.skipped += 1,
-            Some(item) => match merge_import_record(accounts, item) {
+            Some(item) => match merge_import_record(accounts, item, include_tokens) {
                 MergeOutcome::Appended => result.imported += 1,
                 MergeOutcome::Overwritten => {
                     result.imported += 1;
@@ -152,8 +393,17 @@ pub fn merge_import_records(
 
 /// 导入：读账号库 → 合并 → 写回，返回计数。
 pub fn import_accounts(text: &str, indexes: &[usize]) -> Result<ImportResult, String> {
+    import_accounts_with(text, indexes, true)
+}
+
+/// 同 `import_accounts`，可指定是否导入凭据（见 `merge_import_records_with`）。
+pub fn import_accounts_with(
+    text: &str,
+    indexes: &[usize],
+    include_tokens: bool,
+) -> Result<ImportResult, String> {
     let mut accounts = account::load_accounts();
-    let result = merge_import_records(&mut accounts, text, indexes)?;
+    let result = merge_import_records_with(&mut accounts, text, indexes, include_tokens)?;
     account::save_accounts(&accounts).map_err(|e| format!("保存账号库失败：{e}"))?;
     Ok(result)
 }
@@ -183,9 +433,21 @@ pub fn select_export_records(accounts: &[Value], ids: &[String]) -> Result<Vec<V
     Ok(exported)
 }
 
-/// 导出：按账号 id 列表返回完整记录（含 token）。
+/// 导出：按账号 id 列表返回完整记录（含 token 与来源元数据）。
 pub fn export_accounts(ids: &[String]) -> Result<Vec<Value>, String> {
-    select_export_records(&account::load_accounts(), ids)
+    export_accounts_with(ids, true)
+}
+
+/// 同 `export_accounts`，`include_tokens = false` 时只导出账号信息。
+pub fn export_accounts_with(ids: &[String], include_tokens: bool) -> Result<Vec<Value>, String> {
+    let mut records = prepare_export_records(&account::load_accounts(), ids, include_tokens)?;
+    attach_backup_meta(
+        &mut records,
+        &device_id_at(&device_id_file()),
+        config::now_ms(),
+        include_tokens,
+    );
+    Ok(records)
 }
 
 /// 导出文件名白名单：只允许 `wb-switch-accounts-YYYY-MM-DD.json` 这类由前端生成的文件名。
@@ -235,8 +497,23 @@ pub fn write_records_to_file(
 
 /// 导出：按账号 id 列表把完整记录写入用户选择的路径（保存对话框产物），返回该路径。
 pub fn export_accounts_to_path(ids: &[String], path: &str) -> Result<String, String> {
+    export_accounts_to_path_with(ids, path, true)
+}
+
+/// 同 `export_accounts_to_path`，`include_tokens = false` 时只导出账号信息。
+pub fn export_accounts_to_path_with(
+    ids: &[String],
+    path: &str,
+    include_tokens: bool,
+) -> Result<String, String> {
     validate_export_path(path)?;
-    let records = select_export_records(&account::load_accounts(), ids)?;
+    let mut records = prepare_export_records(&account::load_accounts(), ids, include_tokens)?;
+    attach_backup_meta(
+        &mut records,
+        &device_id_at(&device_id_file()),
+        config::now_ms(),
+        include_tokens,
+    );
     let path_buf = PathBuf::from(path.trim());
     let content = serde_json::to_string_pretty(&records).map_err(|e| e.to_string())?;
     crate::modules::config::atomic_write(&path_buf, &content)
@@ -507,7 +784,7 @@ mod tests {
             "email": "x@y.z",
             "access_token": "SECRET"
         }]"#;
-        let preview = preview_accounts(text).unwrap();
+        let preview = preview_accounts_with(text, None, &HashSet::new()).unwrap();
         assert_eq!(preview["total"], 1);
         assert_eq!(preview["accounts"][0]["index"], 0);
         assert_eq!(preview["accounts"][0]["uid"], "u1");
@@ -540,7 +817,7 @@ mod tests {
                 "access_token": "SECRET"
             }
         ]"#;
-        let preview = preview_accounts(text).unwrap();
+        let preview = preview_accounts_with(text, None, &HashSet::new()).unwrap();
 
         assert_eq!(preview["total"], 2);
         let env = &preview["accounts"][0];
@@ -643,5 +920,264 @@ mod tests {
         merge_import_records(&mut accounts, text, &[0]).unwrap();
         assert_eq!(accounts[0]["note"], "备份备注");
         assert_eq!(accounts[0]["displayField"], "phone");
+    }
+
+    #[test]
+    fn device_id_at_generates_persistent_safe_identifier() {
+        let dir = std::env::temp_dir().join(format!(
+            "wb-switch-device-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let path = dir.join("device_id");
+        let first = device_id_at(&path);
+        let second = device_id_at(&path);
+        assert_eq!(first, second, "同一路径应复用已生成的设备标识");
+        assert!(!first.trim().is_empty());
+        assert_eq!(read_device_id_at(&path).as_deref(), Some(first.as_str()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_meta_detects_other_device_and_is_stripped_on_import() {
+        let mut records = vec![record("a1", Some("u1"), "甲", None, true)];
+        attach_backup_meta(&mut records, "device-a", 123, true);
+        assert_eq!(classify_source_device(&records, Some("device-a")), "local");
+        assert_eq!(classify_source_device(&records, Some("device-b")), "other");
+        assert_eq!(
+            classify_source_device(&records, None),
+            "other",
+            "本机尚无设备标识时无法确认来源，按其他设备保守提示"
+        );
+        assert_eq!(
+            classify_source_device(&[record("a2", Some("u2"), "乙", None, true)], Some("x")),
+            "unknown"
+        );
+
+        let text = serde_json::to_string(&records).unwrap();
+        let mut target: Vec<Value> = vec![];
+        merge_import_records(&mut target, &text, &[0]).unwrap();
+        assert_eq!(target.len(), 1);
+        assert!(
+            target[0].get(BACKUP_META_KEY).is_none(),
+            "来源元数据不得写入账号库"
+        );
+        assert_eq!(target[0]["access_token"], "token-a1");
+    }
+
+    #[test]
+    fn metadata_only_import_updates_display_fields_and_creates_placeholder() {
+        let mut local = record("local", Some("u1"), "旧名称", Some("old@x.y"), true);
+        local["refresh_token"] = json!("local-rt");
+        local["refreshedAt"] = json!(500);
+        local["note"] = json!("本地旧备注");
+        local["displayField"] = json!("nickname");
+        local["workbuddy_auth"] = json!({"account": {"uid": "u1"}});
+        let mut accounts = vec![local];
+
+        let text = serde_json::to_string(&vec![
+            json!({
+                "id": "imp-1", "uid": "u1", "nickname": "新名称", "email": "new@x.y",
+                "note": "同步备注", "displayField": "note", "variant": "ai",
+                "access_token": "imported-at", "refresh_token": "imported-rt", "refreshedAt": 999,
+                "backupMeta": {"version": 1, "deviceId": "device-b", "exportedAt": 1}
+            }),
+            json!({
+                "uid": "u-new", "nickname": "新账号", "email": "new@x.y",
+                "enterpriseName": "示例企业", "note": "新备注", "displayField": "note",
+                "variant": "ai", "backupMeta": {"version": 1, "deviceId": "device-b"}
+            }),
+            json!({
+                "nickname": "缺少 uid 的脏记录",
+                "backupMeta": {"version": 1, "deviceId": "device-b"}
+            }),
+        ])
+        .unwrap();
+
+        let result = merge_import_records_with(&mut accounts, &text, &[0, 1, 2], false).unwrap();
+        assert_eq!(result.imported, 2, "已有账号更新 + 新账号建立占位记录");
+        assert_eq!(result.overwritten, 1);
+        assert_eq!(result.skipped, 1, "缺少 uid 的记录应跳过");
+        assert_eq!(accounts.len(), 2);
+
+        assert_eq!(accounts[0]["nickname"], "新名称");
+        assert_eq!(accounts[0]["email"], "new@x.y");
+        assert_eq!(accounts[0]["note"], "同步备注");
+        assert_eq!(accounts[0]["displayField"], "note");
+        assert!(
+            accounts[0].get("variant").is_none(),
+            "仅账号信息导入不得改动已有账号档位"
+        );
+        assert_eq!(
+            accounts[0]["access_token"], "token-local",
+            "本地 token 不得被覆盖"
+        );
+        assert_eq!(accounts[0]["refresh_token"], "local-rt");
+        assert_eq!(accounts[0]["refreshedAt"], 500);
+        assert!(accounts[0].get("workbuddy_auth").is_some());
+
+        let placeholder = &accounts[1];
+        assert!(account::get_str(placeholder, "id").is_some());
+        assert_eq!(placeholder["uid"], "u-new");
+        assert_eq!(placeholder["nickname"], "新账号");
+        assert_eq!(placeholder["email"], "new@x.y");
+        assert_eq!(placeholder["enterpriseName"], "示例企业");
+        assert_eq!(placeholder["note"], "新备注");
+        assert_eq!(placeholder["displayField"], "note");
+        assert_eq!(placeholder["variant"], "ai");
+        assert_eq!(placeholder["needs_relogin"], true);
+        assert_eq!(
+            placeholder["needs_relogin_reason"],
+            METADATA_PLACEHOLDER_REASON
+        );
+        assert!(placeholder.get("access_token").is_none());
+        assert!(placeholder.get("refresh_token").is_none());
+        assert!(placeholder.get("workbuddy_auth").is_none());
+        assert!(placeholder.get("backupMeta").is_none());
+    }
+
+    #[test]
+    fn metadata_export_strips_all_credentials_and_keeps_presentation_fields() {
+        let accounts = vec![json!({
+            "id": "a1",
+            "uid": "u1",
+            "nickname": "甲",
+            "email": "a@b.c",
+            "enterpriseName": "示例企业",
+            "enterpriseId": "ent-1",
+            "note": "示例备注",
+            "displayField": "note",
+            "variant": "ai",
+            "access_token": "tok-secret",
+            "refresh_token": "ref-secret",
+            "token_type": "Bearer",
+            "expiresAt": 999,
+            "refreshExpiresAt": 999,
+            "refreshedAt": 123,
+            "createdAt": 1,
+            "auth_raw": {"secret": "x"},
+            "profile_raw": {"secret": "y"},
+            "workbuddy_auth": {"auth": {"accessToken": "z"}},
+            "needs_relogin": true,
+            "needs_relogin_reason": "旧错误"
+        })];
+        let exported = prepare_export_records(&accounts, &["a1".to_string()], false).unwrap();
+        assert_eq!(exported.len(), 1);
+        let record = &exported[0];
+        assert_eq!(record["uid"], "u1");
+        assert_eq!(record["nickname"], "甲");
+        assert_eq!(record["email"], "a@b.c");
+        assert_eq!(record["enterpriseName"], "示例企业");
+        assert_eq!(record["enterpriseId"], "ent-1");
+        assert_eq!(record["note"], "示例备注");
+        assert_eq!(record["displayField"], "note");
+        assert_eq!(record["variant"], "ai");
+        for key in [
+            "access_token",
+            "refresh_token",
+            "token_type",
+            "expiresAt",
+            "refreshExpiresAt",
+            "refreshedAt",
+            "createdAt",
+            "auth_raw",
+            "profile_raw",
+            "workbuddy_auth",
+            "needs_relogin",
+            "needs_relogin_reason",
+        ] {
+            assert!(record.get(key).is_none(), "仅账号信息导出不得包含 {key}");
+        }
+        let text = serde_json::to_string(&exported).unwrap();
+        assert!(!text.contains("tok-secret"));
+        assert!(!text.contains("ref-secret"));
+    }
+
+    #[test]
+    fn metadata_export_rejects_record_without_uid() {
+        let accounts = vec![record("a1", None, "无 uid", None, true)];
+        let err = prepare_export_records(&accounts, &["a1".to_string()], false).unwrap_err();
+        assert!(err.contains("uid"), "{err}");
+    }
+
+    #[test]
+    fn metadata_export_import_roundtrip_creates_scan_ready_account() {
+        let source = vec![json!({
+            "id": "a1",
+            "uid": "u1",
+            "nickname": "示例账号",
+            "email": "demo@example.com",
+            "note": "示例备注",
+            "displayField": "note",
+            "variant": "ai",
+            "access_token": "secret"
+        })];
+        let mut exported = prepare_export_records(&source, &["a1".to_string()], false).unwrap();
+        attach_backup_meta(&mut exported, "device-a", 1, false);
+        assert_eq!(exported[0]["backupMeta"]["includesTokens"], false);
+
+        let text = serde_json::to_string(&exported).unwrap();
+        let mut target: Vec<Value> = vec![];
+        let preview = preview_accounts_with(&text, Some("device-b"), &HashSet::new()).unwrap();
+        assert_eq!(preview["accounts"][0]["hasToken"], false);
+        assert_eq!(preview["accounts"][0]["existing"], false);
+
+        let result = merge_import_records_with(&mut target, &text, &[0], false).unwrap();
+        assert_eq!(result.imported, 1);
+        assert_eq!(result.overwritten, 0);
+        assert_eq!(target.len(), 1);
+        assert_eq!(target[0]["uid"], "u1");
+        assert_eq!(target[0]["nickname"], "示例账号");
+        assert_eq!(target[0]["note"], "示例备注");
+        assert_eq!(target[0]["variant"], "ai");
+        assert_eq!(target[0]["needs_relogin"], true);
+        assert!(target[0].get("access_token").is_none());
+
+        // 扫码登录后按 uid 命中占位记录并补全凭据，保留本地备注与 createdAt。
+        let _ = account::upsert_collected_account(
+            &mut target,
+            json!({
+                "id": "new-id",
+                "uid": "u1",
+                "nickname": "示例账号",
+                "email": "demo@example.com",
+                "access_token": "fresh-at",
+                "refresh_token": "fresh-rt",
+                "variant": "ai",
+                "refreshedAt": 100,
+                "createdAt": 100,
+                "relogin": true
+            }),
+        );
+        assert_eq!(target.len(), 1);
+        assert_eq!(target[0]["access_token"], "fresh-at");
+        assert_eq!(target[0]["note"], "示例备注");
+        assert!(target[0].get("needs_relogin").is_none());
+    }
+
+    #[test]
+    fn preview_reports_source_device_and_existing_accounts() {
+        let records = vec![
+            json!({
+                "uid": "u-local", "nickname": "本地",
+                "access_token": "t1",
+                "backupMeta": {"version": 1, "deviceId": "device-a"}
+            }),
+            json!({
+                "uid": "u-only-remote", "nickname": "远端",
+                "access_token": "t2",
+                "backupMeta": {"version": 1, "deviceId": "device-b"}
+            }),
+        ];
+        let text = serde_json::to_string(&records).unwrap();
+        let local_uids: HashSet<String> = ["u-local".to_string()].into_iter().collect();
+        let preview = preview_accounts_with(&text, Some("device-a"), &local_uids).unwrap();
+        assert_eq!(preview["total"], 2);
+        assert_eq!(
+            preview["sourceDevice"], "other",
+            "混合来源按其他设备保守提示"
+        );
+        assert_eq!(preview["accounts"][0]["existing"], true);
+        assert_eq!(preview["accounts"][1]["existing"], false);
+        assert!(preview["accounts"][0].get("access_token").is_none());
     }
 }

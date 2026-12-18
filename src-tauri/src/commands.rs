@@ -485,15 +485,22 @@ pub fn import_local(variant: Option<String>) -> Result<Value, String> {
 
 /// POST /api/export-accounts —— 按账号 id 列表导出完整记录（含 token）。
 #[tauri::command]
-pub fn export_accounts(account_ids: Vec<String>) -> Result<Value, String> {
-    export_import::export_accounts(&account_ids)
+pub fn export_accounts(
+    account_ids: Vec<String>,
+    include_tokens: Option<bool>,
+) -> Result<Value, String> {
+    export_import::export_accounts_with(&account_ids, include_tokens.unwrap_or(true))
         .map(|records| json!({ "ok": true, "accounts": records }))
 }
 
-/// POST /api/export-accounts-to-path —— 把勾选账号的完整记录写入用户选择的路径（保存对话框产物）。
+/// POST /api/export-accounts-to-path —— 把勾选账号写入用户选择的路径（保存对话框产物）。
 #[tauri::command]
-pub fn export_accounts_to_path(account_ids: Vec<String>, path: String) -> Result<Value, String> {
-    export_import::export_accounts_to_path(&account_ids, &path)
+pub fn export_accounts_to_path(
+    account_ids: Vec<String>,
+    path: String,
+    include_tokens: Option<bool>,
+) -> Result<Value, String> {
+    export_import::export_accounts_to_path_with(&account_ids, &path, include_tokens.unwrap_or(true))
         .map(|path| json!({ "ok": true, "path": path }))
 }
 
@@ -504,9 +511,15 @@ pub fn preview_import_accounts(file_text: String) -> Result<Value, String> {
 }
 
 /// POST /api/import —— 按选中索引把账号导入账号库，返回导入/跳过/覆盖计数。
+/// `include_tokens = false` 时仅更新本机已有账号的展示字段（跨设备导入防互相吊销）。
 #[tauri::command]
-pub fn import_accounts(file_text: String, indexes: Vec<usize>) -> Result<Value, String> {
-    let result = export_import::import_accounts(&file_text, &indexes)?;
+pub fn import_accounts(
+    file_text: String,
+    indexes: Vec<usize>,
+    include_tokens: Option<bool>,
+) -> Result<Value, String> {
+    let result =
+        export_import::import_accounts_with(&file_text, &indexes, include_tokens.unwrap_or(true))?;
     Ok(json!({
         "ok": true,
         "imported": result.imported,

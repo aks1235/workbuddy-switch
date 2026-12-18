@@ -14,17 +14,18 @@ import {
 } from "@/components/ui/dialog";
 import * as api from "@/lib/api";
 import { DEFAULT_VARIANT, variantLabel } from "@/lib/variant";
-import type { ImportPreviewAccount, WbVariant } from "@/lib/types";
+import type { ImportBackupSourceDevice, ImportPreviewAccount, WbVariant } from "@/lib/types";
 
 interface Props {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  /** 导入完成后回调（参数为导入结果计数，附所选账号中的加密凭据数）。 */
+  /** 导入完成后回调（参数为导入结果计数，附所选账号中的加密凭据数与是否仅信息模式）。 */
   onImported?: (result: {
     imported: number;
     skipped: number;
     overwritten: number;
     encrypted: number;
+    metadataOnly: boolean;
   }) => void;
   /** 当前档位；仅用于文案，导入结果按文件内各账号自身的档位归类。 */
   variant?: WbVariant;
@@ -50,6 +51,8 @@ export function ImportAccountsDialog({
   const [fileName, setFileName] = useState("");
   const [fileText, setFileText] = useState("");
   const [preview, setPreview] = useState<ImportPreviewAccount[]>([]);
+  const [sourceDevice, setSourceDevice] = useState<ImportBackupSourceDevice>("unknown");
+  const [metadataOnly, setMetadataOnly] = useState(false);
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [parsing, setParsing] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -60,6 +63,8 @@ export function ImportAccountsDialog({
       setFileName("");
       setFileText("");
       setPreview([]);
+      setSourceDevice("unknown");
+      setMetadataOnly(false);
       setSelected(new Set());
       setParsing(false);
       setBusy(false);
@@ -87,10 +92,15 @@ export function ImportAccountsDialog({
         .previewImportAccounts(text)
         .then((res) => {
           setPreview(res.accounts);
+          setSourceDevice(res.sourceDevice ?? "unknown");
+          // 不含任何 token 的备份（仅账号信息导出）自动走仅账号信息模式，避免完整导入全部跳过。
+          setMetadataOnly(res.accounts.length > 0 && res.accounts.every((a) => !a.hasToken));
           setSelected(new Set(res.accounts.map((a) => a.index)));
         })
         .catch((err) => {
           setPreview([]);
+          setSourceDevice("unknown");
+          setMetadataOnly(false);
           setSelected(new Set());
           setError(api.asError(err));
         })
@@ -100,6 +110,8 @@ export function ImportAccountsDialog({
   }
 
   const allSelected = preview.length > 0 && selected.size === preview.length;
+  /** 文件内没有任何登录凭据：只能按仅账号信息模式导入。 */
+  const metadataOnlyFile = preview.length > 0 && preview.every((a) => !a.hasToken);
 
   function toggleAll() {
     setSelected(allSelected ? new Set() : new Set(preview.map((a) => a.index)));
@@ -121,8 +133,8 @@ export function ImportAccountsDialog({
     try {
       // 所选账号中的加密凭据数：随导入结果上报，供宿主附加能力限制提醒。
       const encrypted = preview.filter((a) => selected.has(a.index) && a.encrypted).length;
-      const res = await api.importAccounts(fileText, [...selected]);
-      onImported?.({ ...res, encrypted });
+      const res = await api.importAccounts(fileText, [...selected], !metadataOnly);
+      onImported?.({ ...res, encrypted, metadataOnly });
       onOpenChange(false);
     } catch (e) {
       setError(api.asError(e));
@@ -159,6 +171,38 @@ export function ImportAccountsDialog({
           {fileName && <span className="truncate text-xs text-muted-foreground">{fileName}</span>}
         </div>
 
+        {!parsing && metadataOnlyFile && (
+          <Alert>
+            <AlertDescription>
+              该文件只包含账号信息（不含登录凭据），将按「仅导入账号信息」模式导入：更新或新建账号的展示信息与备注，不覆盖本机登录态；新建账号需扫码登录。
+            </AlertDescription>
+          </Alert>
+        )}
+
+        {!parsing && preview.length > 0 && sourceDevice !== "local" && !metadataOnlyFile && (
+          <Alert>
+            <AlertDescription>
+              {sourceDevice === "other"
+                ? "该文件来自另一台设备。跨设备同时使用同一账号会互相吊销登录态，建议勾选下方「仅导入账号信息」，各设备分别扫码登录。"
+                : "无法确认该文件的来源设备。若曾在其他电脑导入过同一账号，跨设备同时使用会互相吊销登录态；建议勾选下方「仅导入账号信息」，各设备分别扫码登录。"}
+            </AlertDescription>
+          </Alert>
+        )}
+
+        {!parsing && preview.length > 0 && sourceDevice !== "local" && !metadataOnlyFile && (
+          <label className="flex cursor-pointer items-start gap-2 text-xs text-muted-foreground">
+            <input
+              type="checkbox"
+              className="mt-0.5 size-4 shrink-0 accent-primary"
+              checked={metadataOnly}
+              onChange={(e) => setMetadataOnly(e.target.checked)}
+            />
+            <span>
+              仅导入账号信息（不含登录凭据）：更新或新建账号的展示信息与备注，不覆盖本机登录态；新建账号需扫码登录。
+            </span>
+          </label>
+        )}
+
         {parsing && (
           <div className="flex items-center gap-2 py-4 text-sm text-muted-foreground">
             <Loader2 className="animate-spin" /> 正在解析…
@@ -191,7 +235,14 @@ export function ImportAccountsDialog({
                   {a.encrypted ? (
                     <Badge variant="secondary">加密凭据</Badge>
                   ) : (
-                    !a.hasToken && <Badge variant="outline">缺少 token</Badge>
+                    !a.hasToken && (
+                      <Badge variant="outline">{metadataOnly ? "仅账号信息" : "缺少凭据"}</Badge>
+                    )
+                  )}
+                  {a.existing ? (
+                    <Badge variant="outline">本机已有</Badge>
+                  ) : (
+                    <Badge variant="outline">新账号</Badge>
                   )}
                 </label>
               ))}

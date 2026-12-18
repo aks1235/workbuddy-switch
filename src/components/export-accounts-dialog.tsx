@@ -19,8 +19,8 @@ interface Props {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   accounts: AccountMeta[];
-  /** 导出完成后回调（参数为导出的账号数）。 */
-  onExported?: (count: number) => void;
+  /** 导出完成后回调（参数为导出的账号数、是否包含登录凭据）。 */
+  onExported?: (count: number, includeTokens: boolean) => void;
 }
 
 /** 导出文件名：wb-switch-accounts-YYYY-MM-DD.json */
@@ -57,9 +57,10 @@ function revealLabel(): string {
   return "在 Finder 中显示";
 }
 
-/** 导出账号弹框：多选账号 → 后端导出完整记录（含 token）→ 下载 JSON。 */
+/** 导出账号弹框：多选账号 → 后端导出记录（可选不含 token）→ 下载 JSON。 */
 export function ExportAccountsDialog({ open, onOpenChange, accounts, onExported }: Props) {
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [metadataOnly, setMetadataOnly] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   /** 桌面端导出成功后的文件路径（webui 用浏览器下载，无此状态）。 */
@@ -68,6 +69,7 @@ export function ExportAccountsDialog({ open, onOpenChange, accounts, onExported 
   useEffect(() => {
     if (open) {
       setSelected(new Set());
+      setMetadataOnly(false);
       setBusy(false);
       setError("");
       setSavedPath(null);
@@ -95,11 +97,12 @@ export function ExportAccountsDialog({ open, onOpenChange, accounts, onExported 
     setError("");
     try {
       const ids = [...selected];
+      const includeTokens = !metadataOnly;
       if (api.isWebui()) {
         // webui：浏览器 Blob 下载
-        const res = await api.exportAccounts(ids);
+        const res = await api.exportAccounts(ids, includeTokens);
         downloadJson(exportFileName(), res.accounts);
-        onExported?.(res.accounts.length);
+        onExported?.(res.accounts.length, includeTokens);
         onOpenChange(false);
       } else {
         // 桌面端：系统保存对话框选位置 → 后端写入该路径（WKWebView 不支持 `<a download>`）
@@ -110,9 +113,9 @@ export function ExportAccountsDialog({ open, onOpenChange, accounts, onExported 
           filters: [{ name: "JSON", extensions: ["json"] }],
         });
         if (!path) return; // 用户取消保存对话框
-        const res = await api.exportAccountsToPath(ids, path);
+        const res = await api.exportAccountsToPath(ids, path, includeTokens);
         setSavedPath(res.path);
-        onExported?.(ids.length);
+        onExported?.(ids.length, includeTokens);
       }
     } catch (e) {
       setError(api.asError(e));
@@ -126,15 +129,36 @@ export function ExportAccountsDialog({ open, onOpenChange, accounts, onExported 
       <DialogContent className="min-w-0 overflow-x-hidden">
         <DialogHeader>
           <DialogTitle>导出账号</DialogTitle>
-          <DialogDescription>勾选要导出的账号，导出为 JSON 文件。</DialogDescription>
+          <DialogDescription>
+            勾选要导出的账号，选择是否包含登录凭据，导出为 JSON 文件。
+          </DialogDescription>
         </DialogHeader>
 
-        <Alert variant="warning">
-          <AlertTitle>安全提示</AlertTitle>
-          <AlertDescription>
-            导出文件含登录 token，等同密码，请勿上传网盘或发送给他人。
-          </AlertDescription>
-        </Alert>
+        {metadataOnly ? (
+          <Alert>
+            <AlertTitle>仅导出账号信息</AlertTitle>
+            <AlertDescription>
+              文件只包含昵称、邮箱、备注等账号信息，不含登录凭据，可安全用于跨设备同步；在其他设备导入后需分别扫码登录。
+            </AlertDescription>
+          </Alert>
+        ) : (
+          <Alert variant="warning">
+            <AlertTitle>导出账号信息和登录凭据</AlertTitle>
+            <AlertDescription>
+              文件包含账号信息和登录凭据，请勿外传；在其他设备导入后可免登录，但跨设备同时使用同一账号会互相吊销登录态。
+            </AlertDescription>
+          </Alert>
+        )}
+
+        <label className="flex cursor-pointer items-start gap-2 text-xs text-muted-foreground">
+          <input
+            type="checkbox"
+            className="mt-0.5 size-4 shrink-0 accent-primary"
+            checked={metadataOnly}
+            onChange={(e) => setMetadataOnly(e.target.checked)}
+          />
+          <span>仅导出账号信息（不含登录凭据）</span>
+        </label>
 
         {accounts.length === 0 ? (
           <p className="py-4 text-center text-sm text-muted-foreground">暂无账号可导出。</p>

@@ -92,6 +92,17 @@ export interface ImportPreviewAccount {
   hasToken: boolean;
   /** access_token 为 WorkBuddy 加密信封：可导入，但仅切换可用（签到/积分不可用）。 */
   encrypted: boolean;
+  /** 本机是否已有同 uid 账号（仅账号信息模式会更新此类记录，不存在则新建待登录占位账号）。 */
+  existing: boolean;
+}
+
+/** 导入备份的来源设备：other / unknown 时应提示跨设备共用登录态的风险。 */
+export type ImportBackupSourceDevice = "local" | "other" | "unknown";
+
+export interface ImportPreview {
+  accounts: ImportPreviewAccount[];
+  total: number;
+  sourceDevice: ImportBackupSourceDevice;
 }
 
 /** 导入结果计数。 */

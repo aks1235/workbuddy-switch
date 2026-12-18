@@ -586,26 +586,47 @@ export default function AccountsPage() {
     void ensureCredits(visibleAccounts.map((account) => account.id));
   }, [visibleAccounts, ensureCredits]);
 
-  /** 导出完成提示（含安全提醒）。 */
-  function onExported(count: number) {
-    const text = `已导出 ${count} 个账号。文件含登录 token，等同密码，请勿上传网盘或发送给他人。`;
+  /** 导出完成提示（含安全提醒；仅账号信息模式无凭据风险）。 */
+  function onExported(count: number, includeTokens: boolean) {
+    if (!includeTokens) {
+      toast.success("导出成功", {
+        description: `已导出 ${count} 个账号的账号信息（不含登录凭据），可在其他设备导入后分别扫码登录。`,
+      });
+      return;
+    }
+    const text = `已导出 ${count} 个账号。文件含登录凭据，等同密码，请勿外传。`;
     toast.success("导出成功", { description: text });
   }
 
-  /** 导入完成提示：计数 + token 可能过期提醒（含加密凭据能力限制），并刷新列表。 */
+  /** 导入完成提示：计数 + 凭据可能过期提醒（含加密凭据能力限制），并刷新列表。 */
   function onImported(result: {
     imported: number;
     skipped: number;
     overwritten: number;
     encrypted: number;
+    metadataOnly: boolean;
   }) {
     void fetchAll();
-    const overwriteText = result.overwritten > 0 ? `（覆盖 ${result.overwritten} 个）` : "";
+    const created = Math.max(result.imported - result.overwritten, 0);
+    const detail = [
+      created > 0 ? `新建 ${created} 个` : "",
+      result.overwritten > 0 ? `覆盖 ${result.overwritten} 个` : "",
+    ]
+      .filter(Boolean)
+      .join("，");
+    const countText = `已导入 ${result.imported} 个${detail ? `（${detail}）` : ""}，跳过 ${result.skipped} 个。`;
+    if (result.metadataOnly) {
+      const scanText = created > 0 ? `新建的 ${created} 个账号需扫码登录后方可使用。` : "";
+      toast.success("导入成功", {
+        description: `${countText}仅导入账号信息，未导入登录凭据；${scanText}`,
+      });
+      return;
+    }
     const encryptedText =
       result.encrypted > 0
         ? `其中 ${result.encrypted} 个为加密凭据，仅可用于切换，签到/积分不可用。`
         : "";
-    const text = `已导入 ${result.imported} 个${overwriteText}，跳过 ${result.skipped} 个。${encryptedText}token 可能已过期，切换后可能需要重新登录。`;
+    const text = `${countText}${encryptedText}登录凭据可能已过期，切换后可能需要重新登录。`;
     toast.success("导入成功", { description: text });
   }
 

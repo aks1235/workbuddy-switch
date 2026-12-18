@@ -710,7 +710,11 @@ async fn api_export_accounts(Json(body): Json<Value>) -> Response {
                 .collect()
         })
         .unwrap_or_default();
-    match export_import::export_accounts(&ids) {
+    let include_tokens = body
+        .get("includeTokens")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    match export_import::export_accounts_with(&ids, include_tokens) {
         Ok(records) => json_ok(json!({ "ok": true, "accounts": records })),
         Err(e) => json_err(e, StatusCode::BAD_REQUEST),
     }
@@ -731,7 +735,11 @@ async fn api_export_accounts_to_path(Json(body): Json<Value>) -> Response {
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    match export_import::export_accounts_to_path(&ids, &path) {
+    let include_tokens = body
+        .get("includeTokens")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    match export_import::export_accounts_to_path_with(&ids, &path, include_tokens) {
         Ok(path) => json_ok(json!({ "ok": true, "path": path })),
         Err(e) => json_err(e, StatusCode::BAD_REQUEST),
     }
@@ -764,7 +772,11 @@ async fn api_import(Json(body): Json<Value>) -> Response {
                 .collect()
         })
         .unwrap_or_default();
-    match export_import::import_accounts(&text, &indexes) {
+    let include_tokens = body
+        .get("includeTokens")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    match export_import::import_accounts_with(&text, &indexes, include_tokens) {
         Ok(result) => json_ok(json!({
             "ok": true,
             "imported": result.imported,
