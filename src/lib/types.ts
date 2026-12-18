@@ -378,6 +378,8 @@ export interface SessionLinkPreviewGroup {
 /** 关联会话预览：`supported` 为 false（或 storeStatus 为 unsupported）时不展示同步区块。 */
 export interface SessionLinksPreview {
   supported: boolean;
+  /** 来源登录态：logged_out 表示 WorkBuddy 当前未登录，无法预览/同步，但仍可直接切号。 */
+  sourceStatus?: "ready" | "logged_out";
   storeStatus: "ready" | "missing" | "unavailable" | "unsupported";
   storeError?: string;
   sourceUid: string;

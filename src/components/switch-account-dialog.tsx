@@ -77,6 +77,10 @@ function dedupeTemporaryFiles(items: TemporaryFileInfo[]): TemporaryFileInfo[] {
   return [...seen.values()];
 }
 
+/** WorkBuddy 当前未登录（无来源账号）时的会话区提示：切号仍可继续，只是不能复制会话。 */
+const NOT_LOGGED_IN_HINT =
+  "WorkBuddy 客户端当前未登录（或登录态已过期），无法读取当前账号会话；本次仍可直接切换账号并恢复登录态，但无法复制或同步会话";
+
 /** 切换账号弹窗：可勾选当前账号的会话复制到目标账号（路径 B）。 */
 export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Props) {
   /** 完全磁盘访问 / Finder 均为 macOS 专属授权入口，Windows/Linux 下不显示；
@@ -394,7 +398,7 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
       : sessionsEmpty
         ? currentUid
           ? "当前账号暂无会话，无法复制"
-          : "未检测到当前登录账号，无法列出会话"
+          : NOT_LOGGED_IN_HINT
         : "把当前账号勾选的会话复制给目标账号（复制后归属目标账号）；已经复制过的不会重复复制";
 
   // 关联 tab 不可用（国际版能力判定不通过）时回落到复制会话，避免停在空 tab。
@@ -432,7 +436,7 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
         <p
           className={`flex items-center justify-center px-3 text-center text-sm text-muted-foreground ${LIST_MIN_H}`}
         >
-          {currentUid ? "当前账号暂无会话" : "未检测到当前登录账号，无法列出会话"}
+          {currentUid ? "当前账号暂无会话" : "未检测到当前登录账号，无法列出会话；仍可直接切换账号"}
         </p>
       ) : (
         <SessionTreeList

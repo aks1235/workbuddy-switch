@@ -103,8 +103,14 @@ export function SessionSyncSection({ account, open, disabled, onChange, onMetaCh
   }, [open, accountId, variant, reloadToken]);
 
   const groups = preview?.groups ?? [];
-  // 国际版能力判定不通过：整块不可用（后端执行时仍会强制检查能力）。
-  const unsupported = Boolean(preview && (!preview.supported || preview.storeStatus === "unsupported"));
+  // 来源账号未登录（WorkBuddy 认证文件缺失/退出标记）：后端返回结构化降级状态，
+  // 只提示无法预览/同步，不能当成错误阻断切号。
+  const sourceLoggedOut = preview?.sourceStatus === "logged_out";
+  // 国际版能力判定不通过：整块不可用（后端执行时仍会强制检查能力）；
+  // 能力判定优先于未登录降级，不支持的档位不得因未登录而露出同步区。
+  const unsupported = Boolean(
+    preview && (!preview.supported || preview.storeStatus === "unsupported"),
+  );
   const targetLabel = account ? displayName(account) : "目标账号";
 
   // 状态上报：父组件据此渲染 tab 徽标与常驻提示。
@@ -144,7 +150,7 @@ export function SessionSyncSection({ account, open, disabled, onChange, onMetaCh
   if (unsupported) return null;
 
   const pending = loading || (!preview && !error);
-  const storeUnavailable = preview?.storeStatus === "unavailable";
+  const storeUnavailable = !sourceLoggedOut && preview?.storeStatus === "unavailable";
 
   return (
     <section className="space-y-3" aria-label="关联会话">
@@ -162,7 +168,20 @@ export function SessionSyncSection({ account, open, disabled, onChange, onMetaCh
 
       {pending && <LinksSkeleton />}
 
-      {!pending && (error || storeUnavailable) && (
+      {!pending && !error && sourceLoggedOut && (
+        <div
+          className={cn(
+            "flex items-center justify-center rounded-md border px-3 py-2.5",
+            STATUS_MIN_H,
+          )}
+        >
+          <p className="text-center text-xs text-muted-foreground">
+            WorkBuddy 客户端当前未登录（或登录态已过期），无法读取当前账号的关联会话；本次仍可直接切换账号并恢复登录态。如需同步会话，请先登录 WorkBuddy 后点「重新检查」。
+          </p>
+        </div>
+      )}
+
+      {!pending && !sourceLoggedOut && (error || storeUnavailable) && (
         <div
           className={cn(
             "flex items-center justify-between gap-3 rounded-md border px-3 py-2.5",
@@ -185,7 +204,7 @@ export function SessionSyncSection({ account, open, disabled, onChange, onMetaCh
         </div>
       )}
 
-      {!pending && !error && preview?.storeStatus === "missing" && (
+      {!pending && !sourceLoggedOut && !error && preview?.storeStatus === "missing" && (
         <div
           className={cn(
             "flex items-center justify-center rounded-md border px-3 py-2.5",
@@ -198,7 +217,7 @@ export function SessionSyncSection({ account, open, disabled, onChange, onMetaCh
         </div>
       )}
 
-      {!pending && !error && !storeUnavailable && preview?.storeStatus === "ready" && groups.length === 0 && (
+      {!pending && !sourceLoggedOut && !error && !storeUnavailable && preview?.storeStatus === "ready" && groups.length === 0 && (
         <div
           className={cn(
             "flex items-center justify-center rounded-md border px-3 py-2.5",
@@ -211,7 +230,7 @@ export function SessionSyncSection({ account, open, disabled, onChange, onMetaCh
         </div>
       )}
 
-      {!pending && !error && groups.length > 0 && (
+      {!pending && !sourceLoggedOut && !error && groups.length > 0 && (
         <div className="space-y-2">
           <div className="flex items-center gap-2.5 px-1">
             <Checkbox

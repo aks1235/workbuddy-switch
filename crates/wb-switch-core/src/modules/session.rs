@@ -339,12 +339,13 @@ pub fn current_user_uid(variant: WbVariant) -> Option<String> {
 }
 
 /// 从指定登录态文件读取 uid（单测注入临时文件用）。
+///
+/// 与刷新/切号链路共用 [`auth_file::live_auth_snapshot_at`]：退出标记存在时
+/// WorkBuddy 一律视为未登录（即使残留旧认证文件），这里保持同口径。
 pub fn current_user_uid_at(auth_file: &Path) -> Option<String> {
-    let auth = auth_file::read_auth_file_at(auth_file)?;
-    auth.get("account")
-        .and_then(|a| a.get("uid"))
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
+    auth_file::live_auth_snapshot_at(auth_file)
+        .as_ref()
+        .and_then(auth_file::snapshot_account_uid)
 }
 
 pub(crate) fn table_exists(conn: &Connection, name: &str) -> bool {
@@ -2152,16 +2153,27 @@ fn session_links_preview_at(
     if target_uid.is_empty() {
         return Err("目标账号缺少 uid，无法同步会话".to_string());
     }
-    let source_uid = current_user_uid_at(&paths.auth_file)
-        .ok_or_else(|| "未读取到本机登录态，无法确定来源账号".to_string())?;
+    let supported = variant != WbVariant::Ai || session_copy_supported_at(&paths.data_root);
+    // WorkBuddy 当前未登录（认证文件缺失/退出标记）：来源账号无法确定，无法预览/同步会话；
+    // 但切号本身不依赖来源登录态，因此按结构化状态返回，不能把整次预览当成错误阻断切号。
+    let Some(source_uid) = current_user_uid_at(&paths.auth_file) else {
+        return Ok(json!({
+            "supported": supported,
+            "sourceStatus": "logged_out",
+            "sourceUid": "",
+            "targetUid": target_uid,
+            "groups": [],
+            // 能力判定优先于未登录降级：不支持的档位仍返回 unsupported，前端据此隐藏同步区。
+            "storeStatus": if supported { "missing" } else { "unsupported" },
+        }));
+    };
     if source_uid == target_uid {
         return Err("当前账号与目标账号相同，无需同步会话".to_string());
     }
-    // 能力探测与复制同口径：只对国际版生效（国内版数据根与改造前同构）。
-    let supported = variant != WbVariant::Ai || session_copy_supported_at(&paths.data_root);
 
     let mut report = json!({
         "supported": supported,
+        "sourceStatus": "ready",
         "sourceUid": source_uid,
         "targetUid": target_uid,
         "groups": [],
@@ -8240,6 +8252,53 @@ mod tests {
         assert!(env.body_path(&target_id).exists());
     }
 
+    /// 本机未登录时预览降级为结构化状态：不报错、不阻断切号，只标记无法同步。
+    #[test]
+    fn preview_without_local_login_reports_logged_out_instead_of_error() {
+        let env = Env::new("sync-preview-logged-out");
+        // Env::new 不写认证文件，模拟 WorkBuddy 已退出/登录态缺失。
+        let report = preview(&env, "uid-b");
+        assert_eq!(report["sourceStatus"], "logged_out");
+        assert_eq!(report["supported"], true);
+        assert_eq!(report["storeStatus"], "missing");
+        assert_eq!(report["groups"].as_array().unwrap().len(), 0);
+        assert_eq!(report["targetUid"], "uid-b");
+        assert!(report.get("error").is_none());
+
+        // 档位能力不支持时优先保持 unsupported，未登录降级不能把不支持档位的同步区露出来。
+        let ai_paths = SessionPaths {
+            store_root: env.root.join("store-ai"),
+            data_root: env.root.join("data-ai"),
+            auth_file: env.paths.auth_file.clone(),
+            link_namespace: LinkNamespace::WorkBuddy,
+        };
+        std::fs::create_dir_all(&ai_paths.data_root).unwrap();
+        let unsupported = session_links_preview_at(
+            &ai_paths,
+            WbVariant::Ai,
+            &json!({"id": "ai-1", "uid": "uid-b", "variant": "ai"}),
+        )
+        .unwrap();
+        assert_eq!(unsupported["sourceStatus"], "logged_out");
+        assert_eq!(unsupported["supported"], false);
+        assert_eq!(unsupported["storeStatus"], "unsupported");
+        assert_eq!(unsupported["groups"].as_array().unwrap().len(), 0);
+
+        // 登录态恢复后回到正常 ready 状态。
+        env.set_login("uid-a");
+        let ready = preview(&env, "uid-b");
+        assert_eq!(ready["sourceStatus"], "ready");
+        assert_eq!(ready["sourceUid"], "uid-a");
+
+        // 退出标记优先于残留认证文件：WorkBuddy 会忽略带标记的登录态。
+        let mut marker = env.paths.auth_file.as_os_str().to_os_string();
+        marker.push(".logged-out");
+        std::fs::write(&marker, "logged-out").unwrap();
+        let marked = preview(&env, "uid-b");
+        assert_eq!(marked["sourceStatus"], "logged_out");
+        assert_eq!(marked["sourceUid"], "");
+    }
+
     /// 预览的能力与状态上报：档位不支持、关联存储未初始化、入参错误。
     #[test]
     fn preview_reports_supported_and_store_status() {
@@ -8249,6 +8308,7 @@ mod tests {
         // 关联存储还没建立 → missing，不是错误。
         let report = preview(&env, "uid-b");
         assert_eq!(report["supported"], true);
+        assert_eq!(report["sourceStatus"], "ready");
         assert_eq!(report["storeStatus"], "missing");
         assert_eq!(report["groups"].as_array().unwrap().len(), 0);
 
