@@ -104,8 +104,9 @@ fn is_unauthorized(resp: &Value) -> bool {
 
 /// 发旅行接口请求；遇到未授权且存在 refresh token 时刷新一次并重试。
 async fn travel_request(path: &str, method: &str, body: Option<Value>, account: &Value) -> Value {
-    // 加密信封凭据短路：不发空 Bearer，直接给出可读错误（issue #94）。
-    if let Some(err) = account::envelope_token_error(account) {
+    // 加密信封 / 原生加密态 / 已失效凭据统一短路：不发空 Bearer 或旧明文 token，
+    // 直接给出可读错误（issue #94）。
+    if let Some(err) = refresh::plaintext_credential_block_reason(account) {
         return json!({"code": -2, "message": err});
     }
     let url = format!("{WORKBUDDY_API_ENDPOINT}{path}");

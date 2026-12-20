@@ -96,6 +96,8 @@ fn spawn_background_loops(app: tauri::AppHandle) {
     });
 
     tauri::async_runtime::spawn(async move {
+        // 启动即捕获当前活跃 `.info` 快照（含原生加密登录态），让账号库与 WorkBuddy 对齐。
+        modules::account::capture_live_workbuddy_snapshots();
         let mut last_keepalive_day = String::new();
         let mut last_rotate_at: i64 = 0;
         loop {
@@ -324,6 +326,8 @@ pub fn run() {
         {
             // 应用退出前落盘主窗口几何状态（托盘退出走 app.exit，窗口此后不再可查询）。
             if matches!(event, tauri::RunEvent::Exit) {
+                // 退出前再捕获一次活跃 `.info` 快照，避免关闭期间最新的原生登录态丢失。
+                modules::account::capture_live_workbuddy_snapshots();
                 // 主动结束随包分发的 Agent Companion 运行时（各平台一致：正常退出也
                 // 不让它滞留，避免退出后立刻手动运行安装包/卸载程序时文件被占用）。
                 crate::companion::stop_runtime();

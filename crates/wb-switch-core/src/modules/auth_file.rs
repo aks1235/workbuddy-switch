@@ -345,7 +345,7 @@ fn permission_denied_message() -> &'static str {
 
 /// 选择可原样写回目标 `.info` 的官方快照：只有 uid 匹配且快照不旧于账号库明文凭据时才使用，
 /// 以保留 WorkBuddy 自己刷新得到的加密信封，避免切回时用旧明文覆盖成失效登录态。
-fn restorable_snapshot_for_account(acc: &Value) -> Option<Value> {
+pub fn restorable_snapshot_for_account(acc: &Value) -> Option<Value> {
     let uid = get_str(acc, "uid")?;
     let snapshot = acc.get("workbuddy_auth").filter(|v| v.is_object())?;
     if snapshot_account_uid(snapshot).as_deref() != Some(uid.as_str()) {

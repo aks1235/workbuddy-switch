@@ -45,6 +45,8 @@ pub async fn get_status(variant: Option<String>) -> Result<AppStatus, String> {
 }
 
 fn build_app_status(variant: WbVariant) -> AppStatus {
+    // 自然节点捕获活跃 `.info` 快照：原生加密登录态入账号库，并清除过期的重登标记。
+    account::capture_live_workbuddy_snapshot(variant);
     let auth = auth_file::read_auth_file(variant);
     let current = auth.as_ref().map(|a| {
         let acct = a.get("account").cloned().unwrap_or_else(|| json!({}));
@@ -73,6 +75,8 @@ fn build_app_status(variant: WbVariant) -> AppStatus {
 /// 返回全部档位的账号；每行 meta 自带 `variant`，由前端按当前档位过滤。
 #[tauri::command]
 pub fn get_accounts() -> Value {
+    // 打开账号页 / 刷新列表时先同步活跃登录态快照，避免界面状态落后于 WorkBuddy。
+    account::capture_live_workbuddy_snapshots();
     let metas: Vec<Value> = account::load_accounts()
         .iter()
         .map(account::account_meta)

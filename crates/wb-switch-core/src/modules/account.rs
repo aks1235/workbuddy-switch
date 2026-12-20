@@ -412,6 +412,14 @@ pub fn record_workbuddy_auth_snapshot_at(
             crate::modules::auth_file::apply_plain_auth_tokens(&mut updated, &tokens);
         }
     }
+    // 快照已新到可原样恢复（含原生登录的加密信封）时，账号库旧明文链的失效标记已经
+    // 过时：切换会优先用该快照恢复登录态，界面不应再显示「需重新登录 / 401」。
+    if crate::modules::auth_file::restorable_snapshot_for_account(&updated).is_some() {
+        if let Some(map) = updated.as_object_mut() {
+            map.remove("needs_relogin");
+            map.remove("needs_relogin_reason");
+        }
+    }
     if updated == accounts[index] {
         return Ok(false);
     }
@@ -423,6 +431,59 @@ pub fn record_workbuddy_auth_snapshot_at(
 /// 把当前生效的官方登录态快照按 uid 保存到默认账号库。
 pub fn record_workbuddy_auth_snapshot(uid: &str, snapshot: &Value) -> Result<bool, String> {
     record_workbuddy_auth_snapshot_at(&accounts_file(), uid, snapshot)
+}
+
+/// 清除“已有可恢复且不旧于本地凭据的 `workbuddy_auth` 快照”账号上残留的
+/// `needs_relogin` 标记（兼容旧版本只更新快照、未清标记的存量记录）。
+fn reconcile_snapshot_relogin_flags_at(path: &Path) -> bool {
+    let mut accounts = load_accounts_from_path(path);
+    let mut changed = false;
+    for account in &mut accounts {
+        if account.get("needs_relogin").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        if crate::modules::auth_file::restorable_snapshot_for_account(account).is_none() {
+            continue;
+        }
+        if let Some(map) = account.as_object_mut() {
+            map.remove("needs_relogin");
+            map.remove("needs_relogin_reason");
+            changed = true;
+        }
+    }
+    if changed && save_accounts_to_path(path, &accounts).is_err() {
+        return false;
+    }
+    changed
+}
+
+fn capture_live_workbuddy_snapshot_inner(variant: WbVariant) -> bool {
+    let Some(snapshot) = crate::modules::auth_file::live_auth_snapshot(variant) else {
+        return false;
+    };
+    let Some(uid) = crate::modules::auth_file::snapshot_account_uid(&snapshot) else {
+        return false;
+    };
+    record_workbuddy_auth_snapshot(&uid, &snapshot).unwrap_or(false)
+}
+
+/// 把指定档位当前活跃 `.info`（明文或加密信封）按 uid 捕获为 `workbuddy_auth` 快照，
+/// 并顺带清理存量账号上已被新鲜快照覆盖的失效标记。
+///
+/// 原生登录写入的是 `$wbEncrypted` 加密信封，明文同步无法解出 token，只能靠快照
+/// 原样保存、切换时原样恢复；在启动 / 刷新列表 / 切换 / 退出等自然节点调用即可让
+/// 账号库跟上最新登录态，无需后台常驻监听。
+pub fn capture_live_workbuddy_snapshot(variant: WbVariant) -> bool {
+    let _ = reconcile_snapshot_relogin_flags_at(&accounts_file());
+    capture_live_workbuddy_snapshot_inner(variant)
+}
+
+/// 捕获全部档位当前活跃 `.info` 快照并清理过期失效标记；单个档位失败不影响另一个。
+pub fn capture_live_workbuddy_snapshots() {
+    for variant in [WbVariant::Cn, WbVariant::Ai] {
+        let _ = capture_live_workbuddy_snapshot_inner(variant);
+    }
+    let _ = reconcile_snapshot_relogin_flags_at(&accounts_file());
 }
 
 /// 备注长度上限（字符数），与前端输入框 maxLength 保持一致。
@@ -1373,6 +1434,101 @@ mod tests {
 
         // uid 不匹配的快照不写入。
         assert!(!record_workbuddy_auth_snapshot_at(&path, "uid-2", &plain).unwrap());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fresh_encrypted_snapshot_clears_stale_relogin_flag() {
+        let root = std::env::temp_dir().join(format!(
+            "wb-switch-account-snapshot-relogin-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("accounts.json");
+        let mut existing = account("a-1", Some("uid-1"), "小明", None);
+        existing["variant"] = json!("cn");
+        existing["access_token"] = json!("old-at");
+        existing["refresh_token"] = json!("old-rt");
+        existing["refreshedAt"] = json!(1000);
+        existing["needs_relogin"] = json!(true);
+        existing["needs_relogin_reason"] = json!("刷新失败(code=401): refresh token revoked");
+        save_accounts_to_path(&path, &[existing]).unwrap();
+
+        let encrypted_snapshot = |last_refresh: i64| {
+            json!({
+                "account": {"uid": "uid-1", "nickname": "User"},
+                "auth": {
+                    "accessToken": {"$wbEncrypted": 1, "envelope": "enc-at"},
+                    "refreshToken": {"$wbEncrypted": 1, "envelope": "enc-rt"},
+                    "lastRefreshTime": last_refresh
+                }
+            })
+        };
+
+        // 早于账号库本地时间的旧快照不能清除失效标记。
+        let _ = record_workbuddy_auth_snapshot_at(&path, "uid-1", &encrypted_snapshot(500));
+        let saved = load_accounts_from_path(&path);
+        assert_eq!(saved[0]["needs_relogin"], true);
+        assert_eq!(
+            saved[0]["needs_relogin_reason"],
+            "刷新失败(code=401): refresh token revoked"
+        );
+
+        // 更新的原生加密快照可原样恢复：清除过期的重登标记，但不改写账号库明文凭据。
+        assert!(
+            record_workbuddy_auth_snapshot_at(&path, "uid-1", &encrypted_snapshot(2000)).unwrap()
+        );
+        let saved = load_accounts_from_path(&path);
+        assert!(saved[0].get("needs_relogin").is_none());
+        assert!(saved[0].get("needs_relogin_reason").is_none());
+        assert_eq!(saved[0]["access_token"], "old-at");
+        assert_eq!(saved[0]["refresh_token"], "old-rt");
+        assert_eq!(saved[0]["workbuddy_auth"], encrypted_snapshot(2000));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reconcile_clears_only_accounts_with_restorable_snapshot() {
+        let root = std::env::temp_dir().join(format!(
+            "wb-switch-account-reconcile-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("accounts.json");
+        let snapshot = json!({
+            "account": {"uid": "uid-1", "nickname": "User"},
+            "auth": {
+                "accessToken": {"$wbEncrypted": 1, "envelope": "enc-at"},
+                "refreshToken": {"$wbEncrypted": 1, "envelope": "enc-rt"},
+                "lastRefreshTime": 3000
+            }
+        });
+        let mut with_snapshot = account("a-1", Some("uid-1"), "小明", None);
+        with_snapshot["variant"] = json!("cn");
+        with_snapshot["refreshedAt"] = json!(1000);
+        with_snapshot["workbuddy_auth"] = snapshot;
+        with_snapshot["needs_relogin"] = json!(true);
+        with_snapshot["needs_relogin_reason"] = json!("旧失败原因");
+
+        let mut without_snapshot = account("a-2", Some("uid-2"), "小红", None);
+        without_snapshot["variant"] = json!("cn");
+        without_snapshot["refreshedAt"] = json!(1000);
+        without_snapshot["needs_relogin"] = json!(true);
+        without_snapshot["needs_relogin_reason"] = json!("应保留原因");
+        save_accounts_to_path(&path, &[with_snapshot, without_snapshot]).unwrap();
+
+        assert!(reconcile_snapshot_relogin_flags_at(&path));
+        let saved = load_accounts_from_path(&path);
+        assert!(saved[0].get("needs_relogin").is_none());
+        assert!(saved[0].get("needs_relogin_reason").is_none());
+        assert_eq!(saved[1]["needs_relogin"], true);
+        assert_eq!(saved[1]["needs_relogin_reason"], "应保留原因");
+        assert!(
+            !reconcile_snapshot_relogin_flags_at(&path),
+            "无变化不应重复落盘"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

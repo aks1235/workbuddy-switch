@@ -29,7 +29,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::modules::account::{
-    account_display_name, build_auth_headers, envelope_token_error, load_accounts, variant_of,
+    account_display_name, build_auth_headers, load_accounts, variant_of,
 };
 use crate::modules::config::{
     add_checkin_log, http_request, is_route_missing, load_checkin_config, load_checkin_logs,
@@ -140,8 +140,9 @@ fn skips_refresh_before_retry(variant: WbVariant, resp: &Value) -> bool {
 
 /// 发单次签到请求；遇到未授权且存在 refresh token 时刷新一次并重试。
 async fn checkin_request_once(path: &str, account: &Value, variant: WbVariant) -> Value {
-    // 加密信封凭据短路：不发空 Bearer，直接给出可读错误（issue #94）。
-    if let Some(err) = envelope_token_error(account) {
+    // 加密信封 / 原生加密态 / 已失效凭据统一短路：不发空 Bearer 或旧明文 token，
+    // 直接给出可读错误（issue #94）。
+    if let Some(err) = refresh::plaintext_credential_block_reason(account) {
         return json!({"code": -2, "message": err});
     }
     let url = format!("{}{path}", variant.api_endpoint());

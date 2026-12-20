@@ -9,8 +9,7 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 
 use crate::modules::account::{
-    account_display_name, build_auth_headers, enterprise_id_of, envelope_token_error,
-    is_enterprise_account, variant_of,
+    account_display_name, build_auth_headers, enterprise_id_of, is_enterprise_account, variant_of,
 };
 use crate::modules::config::{
     http_request, is_route_missing, load_checkin_config, now_ms, CHECKIN_API_PREFIX,
@@ -376,8 +375,9 @@ fn is_transport_error(response: &Value) -> bool {
 /// 新鲜，遇到未授权时使用 refresh token 重试一次。调用方只拿到上游 JSON，
 /// 不会把认证字段拼进返回值。
 pub async fn authenticated_post(account: &Value, url: &str, body: Value) -> Value {
-    // 加密信封凭据短路：不发空 Bearer，直接给出可读错误（issue #94）。
-    if let Some(err) = envelope_token_error(account) {
+    // 加密信封 / 原生加密态 / 已失效凭据统一短路：不发空 Bearer 或旧明文 token，
+    // 直接给出可读提示（issue #94），避免网关 401 HTML 回显到卡片。
+    if let Some(err) = refresh::plaintext_credential_block_reason(account) {
         return json!({"code": -2, "message": err});
     }
     let config = load_checkin_config();
@@ -820,15 +820,10 @@ fn uses_three_endpoint_query(variant: WbVariant) -> bool {
 
 /// 查询单账号的积分资源及到期时间。
 pub async fn get_credit_expiry(account: &Value) -> Value {
-    // 加密信封凭据短路：明文解不出来，任何请求都只会发出空 Bearer 并换回网关 401。
-    // 本入口同时覆盖新三路接口与旧接口回退两条取数链路，不再空跑请求。
-    if let Some(error) = envelope_token_error(account) {
-        return json!({
-            "ok": false,
-            "accountId": account.get("id").cloned().unwrap_or(Value::Null),
-            "accountName": account_display_name(account),
-            "error": error,
-        });
+    // 加密信封 / 原生加密态 / 已失效凭据统一短路：明文解不出来或旧链已失效时，
+    // 任何请求都只会换回网关 401；本入口同时覆盖新三路接口与旧接口回退两条链路。
+    if let Some(error) = refresh::plaintext_credential_block_reason(account) {
+        return credit_error_result(account, error);
     }
 
     let now = now_ms();

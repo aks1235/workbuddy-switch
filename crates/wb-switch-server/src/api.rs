@@ -265,6 +265,8 @@ fn query_param(query: Option<&str>, key: &str) -> Option<String> {
 
 async fn api_status(RawQuery(query): RawQuery) -> Response {
     let variant = query_variant(query.as_deref());
+    // 自然节点捕获活跃 `.info` 快照：原生加密登录态入账号库，并清除过期的重登标记。
+    account::capture_live_workbuddy_snapshot(variant);
     let auth = auth_file::read_auth_file(variant);
     let current = auth.as_ref().map(|a| {
         let acct = a.get("account").cloned().unwrap_or_else(|| json!({}));
@@ -287,6 +289,8 @@ async fn api_status(RawQuery(query): RawQuery) -> Response {
 /// GET /api/accounts —— 返回全部档位的账号，`current` 取请求档位的登录态。
 async fn api_accounts(RawQuery(query): RawQuery) -> Response {
     let variant = query_variant(query.as_deref());
+    // 打开账号页 / 刷新列表时先同步活跃登录态快照，避免界面状态落后于 WorkBuddy。
+    account::capture_live_workbuddy_snapshots();
     json_ok(json!({
         "accounts": account::load_accounts()
             .iter()

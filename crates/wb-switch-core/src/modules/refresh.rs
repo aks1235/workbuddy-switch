@@ -512,6 +512,80 @@ fn is_active_workbuddy_account(account: &Value) -> bool {
     auth_file::snapshot_account_uid(&snapshot).as_deref() == Some(uid.as_str())
 }
 
+/// 非切换链路（积分 / 签到等明文 API 请求）在发请求前的凭据可用性拦截。
+///
+/// 返回 `Some(reason)` 时调用方应直接展示可读提示，不再用账号库旧明文 token
+/// 发请求或触发刷新：既避免网关 401 HTML 回显（issue #94），也避免在刷新轮换
+/// 共享链后无法写回加密 `.info`、导致 WorkBuddy 下一次刷新被吊销。
+pub fn plaintext_credential_block_reason(account: &Value) -> Option<String> {
+    plaintext_credential_block_reason_at(account, &auth_file::auth_file_path(variant_of(account)))
+}
+
+/// 账号库明文凭据的刷新时间（毫秒），用于与加密快照的 `lastRefreshTime` 比较。
+fn account_plain_refresh_time(account: &Value) -> Option<i64> {
+    let parse = |key: &str| -> Option<i64> {
+        let value = account.get(key)?;
+        value
+            .as_i64()
+            .or_else(|| value.as_f64().map(|f| f as i64))
+            .or_else(|| value.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+    };
+    parse("refreshedAt").or_else(|| parse("createdAt"))
+}
+
+/// 加密快照是否明确晚于账号库明文链的刷新时间。
+///
+/// 严格晚于时，快照可能来自原生登录或 WorkBuddy 自行轮换，账号库明文链大概率已被
+/// 取代 / 吊销，不能用它请求接口；时间相等说明快照就是本账号明文链被 WorkBuddy
+/// 重新加密后的同一形态（如切换写入后 WorkBuddy 将 `.info` 加密），明文链仍可用。
+/// 缺少任一可比较时间时按“快照更新”保守处理，维持原有的加密凭据拦截。
+fn snapshot_is_newer_than_plain_chain(snapshot: &Value, account: &Value) -> bool {
+    match (
+        auth_file::snapshot_last_refresh_time(snapshot),
+        account_plain_refresh_time(account),
+    ) {
+        (Some(snapshot_time), Some(plain_time)) => snapshot_time > plain_time,
+        _ => true,
+    }
+}
+
+fn plaintext_credential_block_reason_at(account: &Value, auth_path: &Path) -> Option<String> {
+    if let Some(error) = crate::modules::account::envelope_token_error(account) {
+        return Some(error);
+    }
+    if let Some(uid) = get_str(account, "uid") {
+        if let Some(snapshot) = auth_file::live_auth_snapshot_at(auth_path) {
+            let same_uid = auth_file::snapshot_account_uid(&snapshot).as_deref() == Some(&uid);
+            if same_uid
+                && auth_file::plain_tokens_from_auth_snapshot(&snapshot).is_none()
+                && snapshot_is_newer_than_plain_chain(&snapshot, account)
+            {
+                return Some(
+                    "当前 WorkBuddy 为原生登录态（加密凭据），本应用无法读取其积分 / 签到；\
+                     如需积分或在切换器中管理，请重新扫码获取明文凭据"
+                        .to_string(),
+                );
+            }
+        }
+    }
+    if let Some(snapshot) = auth_file::restorable_snapshot_for_account(account) {
+        if auth_file::plain_tokens_from_auth_snapshot(&snapshot).is_none()
+            && snapshot_is_newer_than_plain_chain(&snapshot, account)
+        {
+            return Some(
+                "该账号当前为 WorkBuddy 原生登录态（加密凭据快照），本应用无法读取其积分 / 签到；\
+                 如需积分，请在切换器中重新扫码获取明文凭据"
+                    .to_string(),
+            );
+        }
+    }
+    if account.get("needs_relogin").and_then(Value::as_bool) == Some(true) {
+        return Some("该账号凭据已失效，需重新登录后再查询积分或签到".to_string());
+    }
+    None
+}
+
+
 /// 保活检查：每天由后台循环调用一次。普通账号默认（keepalive_days <= 0）无条件刷新
 /// 全部带 refresh token 的账号；当前活跃账号仅在临近过期时轮换并写回 `.info`。
 ///
@@ -527,6 +601,8 @@ pub async fn run_keepalive_cycle() -> Value {
         .get("keepalive_days")
         .and_then(|v| v.as_i64())
         .unwrap_or(0);
+    // 先捕获活跃 `.info` 快照：原生加密登录态进入账号库，并清除过期的重登标记。
+    crate::modules::account::capture_live_workbuddy_snapshots();
     let accounts = crate::modules::account::load_accounts();
     let total = accounts.len();
     let now = now_ms();
@@ -534,6 +610,14 @@ pub async fn run_keepalive_cycle() -> Value {
     for acc in accounts {
         let acc = adopt_live_plain_tokens(&acc);
         let active = is_active_workbuddy_account(&acc);
+        if let Some(reason) = plaintext_credential_block_reason(&acc) {
+            results.push(json!({
+                "email": crate::modules::account::account_display_name(&acc),
+                "status": "skipped",
+                "reason": reason,
+            }));
+            continue;
+        }
         let expires_at = acc.get("expiresAt").and_then(|v| v.as_i64());
         let refresh_expires_at = acc.get("refreshExpiresAt").and_then(|v| v.as_i64());
         if !keepalive_should_refresh(expires_at, refresh_expires_at, keep_days, active, now) {
@@ -1055,5 +1139,73 @@ mod tests {
         let disk = env.read_account();
         assert_eq!(disk["needs_relogin"], true);
         assert_eq!(disk["access_token"], "AT-1");
+    }
+
+    fn encrypted_snapshot(uid: &str, last_refresh: i64) -> Value {
+        auth_snapshot(
+            uid,
+            json!({"$wbEncrypted": 1, "envelope": "enc-at"}),
+            json!({"$wbEncrypted": 1, "envelope": "enc-rt"}),
+            last_refresh,
+        )
+    }
+
+    #[test]
+    fn plaintext_credential_block_reason_covers_native_encrypted_and_relogin_states() {
+        let env = TempRefreshEnv::new();
+        let mut account = active_plain_account(now_ms());
+        account.as_object_mut().unwrap().remove("workbuddy_auth");
+        assert!(
+            plaintext_credential_block_reason_at(&account, &env.auth).is_none(),
+            "普通明文账号不应被拦截"
+        );
+
+        // 当前活跃 `.info` 同 uid 且为加密信封：原生登录态，不应使用账号库旧明文。
+        env.write_auth(&encrypted_snapshot("u-1", 2000));
+        let reason = plaintext_credential_block_reason_at(&account, &env.auth)
+            .expect("原生加密登录态应被拦截");
+        assert!(reason.contains("原生登录态"), "{reason}");
+
+        // 非活跃、无新鲜快照但已标失效：不再发旧明文请求回显 401。
+        let mut other = account.clone();
+        other["uid"] = json!("u-2");
+        other["needs_relogin"] = json!(true);
+        other["needs_relogin_reason"] = json!("刷新失败(code=401)");
+        let reason =
+            plaintext_credential_block_reason_at(&other, &env.auth).expect("已失效账号应被拦截");
+        assert!(reason.contains("重新登录"), "{reason}");
+
+        // 非活跃但有可恢复的新鲜加密快照：同样不可读积分，但给出准确说明。
+        let mut snapped = other;
+        snapped.as_object_mut().unwrap().remove("needs_relogin");
+        snapped["workbuddy_auth"] = encrypted_snapshot("u-2", 3000);
+        let reason = plaintext_credential_block_reason_at(&snapped, &env.auth)
+            .expect("加密快照账号应被拦截");
+        assert!(reason.contains("加密凭据快照"), "{reason}");
+
+        // 快照时间等于明文刷新时间：只是同一链被 WorkBuddy 重新加密为信封，
+        // 明文链仍是最新，不应拦截积分 / 签到 / 保活。
+        let mut same_chain = active_plain_account(now_ms());
+        same_chain["uid"] = json!("u-3");
+        same_chain["refreshedAt"] = json!(3000);
+        same_chain["workbuddy_auth"] = encrypted_snapshot("u-3", 3000);
+        assert!(
+            plaintext_credential_block_reason_at(&same_chain, &env.auth).is_none(),
+            "同一链的加密快照（非活跃）不应拦截明文请求"
+        );
+        // 活跃 `.info` 同 uid 加密但时间相等：同样是当前链，不拦截。
+        env.write_auth(&encrypted_snapshot("u-3", 3000));
+        assert!(
+            plaintext_credential_block_reason_at(&same_chain, &env.auth).is_none(),
+            "同一链的加密快照（活跃）不应拦截明文请求"
+        );
+
+        // 快照或活跃 `.info` 明确晚于明文刷新时间：明文链可能已被取代，仍拦截。
+        env.write_auth(&encrypted_snapshot("u-3", 4000));
+        assert!(
+            plaintext_credential_block_reason_at(&same_chain, &env.auth)
+                .is_some_and(|reason| reason.contains("原生登录态")),
+            "更新的活跃加密链应拦截旧明文"
+        );
     }
 }
