@@ -25,8 +25,8 @@ const MAIN_WINDOW_LABEL: &str = "main";
 const DEFAULT_WIDTH: u32 = 1200;
 const DEFAULT_HEIGHT: u32 = 760;
 /// 与 tauri.conf.json 的 `minWidth` / `minHeight` 保持一致（逻辑像素）。
-const MIN_WIDTH: f64 = 990.0;
-const MIN_HEIGHT: f64 = 610.0;
+const MIN_WIDTH: f64 = 996.0;
+const MIN_HEIGHT: f64 = 609.0;
 const SAVE_DEBOUNCE_MS: u64 = 350;
 /// 判定“保存位置仍可见”的最少重叠尺寸（逻辑像素）：保证标题栏仍可拖动。
 const MIN_VISIBLE_WIDTH: f64 = 160.0;
@@ -450,9 +450,9 @@ mod tests {
         let monitor = area(0, 0, 2560, 1400, 1.25);
         let placement = resolve_placement(&saved(0, 0, 600, 400, false), &[monitor], Some(monitor))
             .expect("placement");
-        assert_eq!((placement.width, placement.height), (990, 610));
-        assert!(placement.x >= 0 && placement.x + (990.0 * 1.25) as i32 <= 2560);
-        assert!(placement.y >= 0 && placement.y + (610.0 * 1.25) as i32 <= 1400);
+        assert_eq!((placement.width, placement.height), (996, 609));
+        assert!(placement.x >= 0 && placement.x + (996.0 * 1.25) as i32 <= 2560);
+        assert!(placement.y >= 0 && placement.y + (609.0 * 1.25) as i32 <= 1400);
     }
 
     #[test]
