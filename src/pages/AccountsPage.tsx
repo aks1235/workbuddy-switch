@@ -6,6 +6,7 @@ import {
   ExternalLink,
   FileDown,
   FileUp,
+  Laptop,
   Loader2,
   QrCode,
   RefreshCw,
@@ -176,6 +177,7 @@ export default function AccountsPage() {
     loading,
     error,
     fetchAll,
+    importLocal,
     deleteAccount,
     creditMap,
     creditLoadingMap,
@@ -190,6 +192,9 @@ export default function AccountsPage() {
   const [oauthOpen, setOauthOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
+  const [importingLocal, setImportingLocal] = useState(false);
+  /** 同步本机账号确认框：点击「同步本机」先确认，避免一键写入账号库。 */
+  const [syncLocalOpen, setSyncLocalOpen] = useState(false);
   const [switchAccount, setSwitchAccount] = useState<AccountMeta | null>(null);
   /** 「账号信息」弹框目标账号（查看信息 / 编辑备注 / 选择显示字段）。 */
   const [infoTarget, setInfoTarget] = useState<AccountMeta | null>(null);
@@ -604,6 +609,24 @@ export default function AccountsPage() {
     toast.success("导出成功", { description: text });
   }
 
+  /** 导入当前档位 WorkBuddy 登录态：只读本地 `.info`，不扫码、不刷新 Token；同 uid 已存在时按账号库规则更新。 */
+  async function onImportLocal() {
+    if (importingLocal) return;
+    setSyncLocalOpen(false);
+    const existedIds = new Set(accounts.map((account) => account.id));
+    setImportingLocal(true);
+    try {
+      const account = await importLocal();
+      toast.success(existedIds.has(account.id) ? "已同步本机当前账号" : "已导入本机当前账号", {
+        description: displayName(account),
+      });
+    } catch (e) {
+      toast.error("导入本机当前账号失败", { description: api.asError(e) });
+    } finally {
+      setImportingLocal(false);
+    }
+  }
+
   /** 导入完成提示：计数 + 凭据可能过期提醒（含加密凭据能力限制），并刷新列表。 */
   function onImported(result: {
     imported: number;
@@ -1000,6 +1023,19 @@ export default function AccountsPage() {
           </div>
           <div className="flex items-center gap-1">
             <DemoAction>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-9 px-2.5"
+                onClick={() => setSyncLocalOpen(true)}
+                disabled={importingLocal}
+                title="读取当前 WorkBuddy 登录态并加入账号库（不扫码、不刷新 Token）"
+              >
+                {importingLocal ? <Loader2 className="animate-spin" /> : <Laptop />}
+                {importingLocal ? "同步中…" : "同步本机"}
+              </Button>
+            </DemoAction>
+            <DemoAction>
               <Button variant="ghost" size="sm" className="h-9 px-2.5" onClick={() => setImportOpen(true)} title="从备份文件导入账号">
                 <FileUp />导入备份
               </Button>
@@ -1134,7 +1170,7 @@ export default function AccountsPage() {
                 </p>
               </>
             ) : (
-              "暂无账号。点击上方「OAuth 扫码添加」接入账号；本机已登录的账号也请一并添加，以便随时切回。"
+              "暂无账号。点击上方「OAuth 扫码添加」接入账号，或用「同步本机」读取当前登录态。"
             )}
           </div>
         ) : (
@@ -1315,6 +1351,31 @@ export default function AccountsPage() {
             </Button>
             <Button onClick={() => void confirmSwitchCodebuddyCli()}>
               关闭 CLI 并切换
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* 同步本机账号确认：点击按钮不直接写入，先说明合并规则 */}
+      <Dialog open={syncLocalOpen} onOpenChange={setSyncLocalOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>同步本机账号</DialogTitle>
+            <DialogDescription>
+              读取本机当前 WorkBuddy 登录态，合并到当前档位的账号库：
+            </DialogDescription>
+          </DialogHeader>
+          <ul className="list-disc space-y-1 pl-5 text-sm text-muted-foreground">
+            <li>未入库的账号：新增一条记录。</li>
+            <li>已存在的账号：更新登录态快照，保留备注与仍有效的明文凭据。</li>
+            <li>仅读取本地登录态文件，不扫码、不刷新 Token、不访问网络。</li>
+          </ul>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setSyncLocalOpen(false)}>
+              取消
+            </Button>
+            <Button disabled={importingLocal} onClick={() => void onImportLocal()}>
+              {importingLocal ? "同步中…" : "同步"}
             </Button>
           </DialogFooter>
         </DialogContent>
