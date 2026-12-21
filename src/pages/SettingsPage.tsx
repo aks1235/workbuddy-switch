@@ -2118,6 +2118,71 @@ function RateLimitCard() {
   );
 }
 
+/** 仅会话关联模式：禁用 Token 刷新与全部自动任务，只保留本地快照、切换与会话关联。 */
+function SessionOnlyCard() {
+  const sessionOnly = useAccountsStore((s) => s.sessionOnly);
+  const setSessionOnly = useAccountsStore((s) => s.setSessionOnly);
+  const [saving, setSaving] = useState(false);
+
+  // 直接进入设置页（未挂载账号页）时也把开关状态与后端对齐。
+  useEffect(() => {
+    let cancelled = false;
+    void api
+      .getSessionOnlyMode()
+      .then((cfg) => {
+        if (!cancelled) setSessionOnly(cfg.enabled === true);
+      })
+      .catch(() => {
+        /* 读取失败保持 store 当前值（默认开启） */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [setSessionOnly]);
+
+  async function onChange(enabled: boolean) {
+    if (saving) return;
+    setSaving(true);
+    const previous = sessionOnly;
+    setSessionOnly(enabled);
+    try {
+      const saved = await api.setSessionOnlyMode(enabled);
+      setSessionOnly(saved.enabled);
+      toast.success(saved.enabled ? "已开启仅会话关联模式" : "已关闭仅会话关联模式", {
+        description: saved.enabled
+          ? "已停用 Token 刷新、保活、积分、签到与旅行任务。"
+          : "已恢复 Token 刷新与自动任务；请注意与 WorkBuddy 客户端的刷新竞争。",
+      });
+    } catch (e) {
+      setSessionOnly(previous);
+      toast.error("保存仅会话关联模式失败", { description: api.asError(e) });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <SettingsGroup id="settings-session-only" title="仅会话关联模式">
+      <CardContent className="space-y-0 p-0">
+        <SettingsFieldRow
+          className="border-b-0"
+          label="禁用 Token 刷新与自动任务"
+          description="开启后切换器只做本地账号快照、切换与会话关联：不调用 Token 刷新接口，不运行保活、自动签到、自动旅行与自动轮换，也不查询积分；建议在 WorkBuddy 客户端内自行扫码切换账号。关闭后恢复原有自动任务。"
+          htmlFor="session-only-mode"
+        >
+          <Switch
+            id="session-only-mode"
+            checked={sessionOnly}
+            disabled={saving}
+            onCheckedChange={(on) => void onChange(on)}
+            aria-label="仅会话关联模式"
+          />
+        </SettingsFieldRow>
+      </CardContent>
+    </SettingsGroup>
+  );
+}
+
 /** 设置页：演示模式不渲染自动签到；Agent Companion 只在桌面正式版显示。 */
 export default function SettingsPage() {
   return (
@@ -2130,6 +2195,7 @@ export default function SettingsPage() {
       <div className="min-w-0 space-y-12">
         <AppearanceCard />
         <SupportedToolsCard />
+        {api.isDemoMode() ? null : <SessionOnlyCard />}
         <PermissionCheckCard />
         {api.isDemoMode() ? null : <AutoCheckinCard />}
         <AutoRotateCard />

@@ -25,10 +25,14 @@ function refreshOnShow() {
 }
 
 export function useCreditAutoRefresh() {
+  const sessionOnly = useAccountsStore((s) => s.sessionOnly);
   const visibleRef = useRef(document.visibilityState !== "hidden");
   const timerRef = useRef<number | undefined>(undefined);
 
   useEffect(() => {
+    // 仅会话关联模式：不自动查询积分，也不启动定时器；关闭该模式后本 effect 会重新运行。
+    if (sessionOnly) return;
+
     function stopTimer() {
       if (timerRef.current !== undefined) {
         window.clearInterval(timerRef.current);
@@ -82,5 +86,5 @@ export function useCreditAutoRefresh() {
       document.removeEventListener("visibilitychange", onVisibility);
       unlisten?.();
     };
-  }, []);
+  }, [sessionOnly]);
 }

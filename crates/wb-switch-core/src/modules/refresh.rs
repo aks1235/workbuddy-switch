@@ -14,8 +14,13 @@ use tokio::sync::Mutex as AsyncMutex;
 use crate::modules::account::{self, build_auth_headers, get_str, variant_of};
 use crate::modules::auth_file;
 use crate::modules::config::{
-    accounts_file, http_request, load_checkin_config, norm_ts, now_ms, RunFlagGuard,
+    accounts_file, http_request, load_checkin_config, norm_ts, now_ms, session_only_mode_enabled,
+    RunFlagGuard,
 };
+
+/// 仅会话关联模式统一提示语：所有被闸门拦下的刷新 / 自动任务共用。
+pub const SESSION_ONLY_REFRESH_BLOCKED: &str =
+    "已开启仅会话关联模式，Token 刷新已停用；如需恢复请在设置中关闭该模式";
 
 static KEEPALIVE_RUNNING: AtomicBool = AtomicBool::new(false);
 
@@ -474,6 +479,11 @@ where
 ///
 /// 刷新失败（refresh token 失效等）时给账号标记 needs_relogin，避免无限重试。
 pub async fn refresh_account_token(account: Value) -> Value {
+    // 仅会话关联模式：统一闸门。不发刷新请求、不改账号库、不写活跃 `.info`，
+    // 任何遗漏的上层调用最多原样返回，绝不会消费一次性 refresh token。
+    if session_only_mode_enabled() {
+        return account;
+    }
     let accounts_path = accounts_file();
     let auth_path = auth_file::auth_file_path(variant_of(&account));
     refresh_account_token_at(account, &accounts_path, &auth_path, |url, headers| async move {
@@ -490,6 +500,10 @@ pub async fn ensure_fresh_token(account: Value, cfg: &Value) -> Value {
         .unwrap_or(24);
     // 先同步账号库 / 活跃 `.info` 中可能更新的明文凭据，再判断是否临近过期。
     let mut account = adopt_live_plain_tokens(&account);
+    if session_only_mode_enabled() {
+        // 仅会话关联模式：只做本地明文同步，不触发刷新。
+        return account;
+    }
     let has_rt = !account
         .get("refresh_token")
         .and_then(|v| v.as_str())
@@ -585,7 +599,6 @@ fn plaintext_credential_block_reason_at(account: &Value, auth_path: &Path) -> Op
     None
 }
 
-
 /// 保活检查：每天由后台循环调用一次。普通账号默认（keepalive_days <= 0）无条件刷新
 /// 全部带 refresh token 的账号；当前活跃账号仅在临近过期时轮换并写回 `.info`。
 ///
@@ -596,6 +609,9 @@ pub async fn run_keepalive_cycle() -> Value {
     let Some(_guard) = RunFlagGuard::try_acquire(&KEEPALIVE_RUNNING) else {
         return json!({"skipped": "already_running"});
     };
+    if session_only_mode_enabled() {
+        return json!({"skipped": "session_only", "checked": 0, "refreshed": []});
+    }
     let cfg = load_checkin_config();
     let keep_days = cfg
         .get("keepalive_days")

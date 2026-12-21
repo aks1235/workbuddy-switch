@@ -1348,9 +1348,25 @@ pub fn get_rotate_logs() -> Value {
     json!({ "logs": rotate::rotate_logs() })
 }
 
+/// GET /api/session-only —— 仅会话关联模式（禁用 Token 刷新与自动任务）。
+#[tauri::command]
+pub fn get_session_only_mode() -> Value {
+    crate::modules::config::session_only_status()
+}
+
+/// POST /api/session-only —— 保存仅会话关联模式。
+#[tauri::command]
+pub fn set_session_only_mode(enabled: bool) -> Result<Value, String> {
+    crate::modules::config::save_session_only_config(&json!({ "enabled": enabled }))
+        .map_err(|e| e.to_string())
+}
+
 /// POST /api/refresh-token —— 单账号刷新 token。
 #[tauri::command]
 pub async fn refresh_account_token(account_id: String) -> Result<Value, String> {
+    if crate::modules::config::session_only_mode_enabled() {
+        return Err(refresh::SESSION_ONLY_REFRESH_BLOCKED.to_string());
+    }
     let acc = account::find_account(&account_id).ok_or("账号不存在")?;
     let fresh = refresh::refresh_account_token(acc).await;
     Ok(account::account_meta(&fresh))

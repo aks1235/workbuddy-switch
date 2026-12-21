@@ -12,8 +12,8 @@ use crate::modules::account::{
     account_display_name, build_auth_headers, enterprise_id_of, is_enterprise_account, variant_of,
 };
 use crate::modules::config::{
-    http_request, is_route_missing, load_checkin_config, now_ms, CHECKIN_API_PREFIX,
-    WORKBUDDY_API_ENDPOINT,
+    http_request, is_route_missing, load_checkin_config, now_ms, session_only_mode_enabled,
+    CHECKIN_API_PREFIX, WORKBUDDY_API_ENDPOINT,
 };
 use crate::modules::credit_usage;
 use crate::modules::refresh::{self, ensure_fresh_token, refresh_account_token};
@@ -820,6 +820,13 @@ fn uses_three_endpoint_query(variant: WbVariant) -> bool {
 
 /// 查询单账号的积分资源及到期时间。
 pub async fn get_credit_expiry(account: &Value) -> Value {
+    if session_only_mode_enabled() {
+        // 仅会话关联模式：不请求积分接口，也不触发惰性刷新或 401 重试刷新。
+        return credit_error_result(
+            account,
+            "已开启仅会话关联模式，积分查询已停用；可在设置中关闭该模式".to_string(),
+        );
+    }
     // 加密信封 / 原生加密态 / 已失效凭据统一短路：明文解不出来或旧链已失效时，
     // 任何请求都只会换回网关 401；本入口同时覆盖新三路接口与旧接口回退两条链路。
     if let Some(error) = refresh::plaintext_credential_block_reason(account) {

@@ -23,8 +23,8 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use crate::modules::account;
 use crate::modules::codebuddy_cli;
 use crate::modules::config::{
-    add_rotate_log, load_auto_rotate_config, load_rotate_logs, now_ms, try_consume_rotate_notify,
-    RunFlagGuard,
+    add_rotate_log, load_auto_rotate_config, load_rotate_logs, now_ms, session_only_mode_enabled,
+    try_consume_rotate_notify, RunFlagGuard,
 };
 use crate::modules::credits;
 use crate::modules::variant::WbVariant;
@@ -244,6 +244,10 @@ pub async fn run_rotate_cycle() -> Value {
     let Some(_guard) = RunFlagGuard::try_acquire(&ROTATE_RUNNING) else {
         return json!({"status": "skipped", "reason": "already_running"});
     };
+    if session_only_mode_enabled() {
+        // 仅会话关联模式：轮换会查积分并可能触发刷新，整轮跳过。
+        return json!({"status": "skipped", "reason": "session_only"});
+    }
 
     let cfg = load_auto_rotate_config();
     if cfg.get("enabled").and_then(|v| v.as_bool()) != Some(true) {

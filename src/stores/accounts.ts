@@ -65,6 +65,12 @@ interface AccountsState {
    * 后台刷新回来后自然覆盖。
    */
   clientStatus: ClientStatusSnapshot;
+  /**
+   * 仅会话关联模式：开启时停用 Token 刷新、自动积分/签到/旅行请求。
+   * 首屏默认 true（配置读到前按安全模式处理），读取失败也保持 true。
+   */
+  sessionOnly: boolean;
+  setSessionOnly: (enabled: boolean) => void;
   loading: boolean;
   error: string | null;
   creditMap: Record<string, CreditExpiry>;
@@ -92,6 +98,7 @@ export const useAccountsStore = create<AccountsState>((set, get) => ({
   variant: DEFAULT_VARIANT,
   status: null,
   clientStatus: EMPTY_CLIENT_STATUS,
+  sessionOnly: true,
   loading: false,
   error: null,
   creditMap: {},
@@ -112,14 +119,41 @@ export const useAccountsStore = create<AccountsState>((set, get) => ({
     set((state) => ({ clientStatus: { ...state.clientStatus, ...patch } }));
   },
 
+  setSessionOnly(enabled) {
+    set(() => ({
+      sessionOnly: enabled,
+      // 开启时清掉上一次的积分缓存与加载态：卡片改显示停用提示，关闭后重新拉取新数据。
+      ...(enabled
+        ? {
+            creditMap: {},
+            creditLoadingMap: {},
+            creditUpdatedAtMap: {},
+            refreshingCredits: false,
+            lastCreditRefreshAt: 0,
+          }
+        : null),
+    }));
+  },
+
   async fetchAll() {
     const variant = get().variant;
     set({ loading: true, error: null });
     try {
-      const [status, { accounts }] = await Promise.all([fetchStatus(variant), api.getAccounts()]);
+      const sessionOnlyPromise = api.isDemoMode()
+        ? Promise.resolve(false)
+        : api
+            .getSessionOnlyMode()
+            .then((cfg) => cfg.enabled === true)
+            // 配置读取失败时保持安全默认（开启），不触发刷新与自动请求。
+            .catch(() => true);
+      const [status, { accounts }, sessionOnly] = await Promise.all([
+        fetchStatus(variant),
+        api.getAccounts(),
+        sessionOnlyPromise,
+      ]);
       // 迟到结果不得覆盖已切换档位的状态。
       if (get().variant !== variant) return;
-      set({ status, accounts, loading: false });
+      set({ status, accounts, sessionOnly, loading: false });
     } catch (e) {
       if (get().variant !== variant) return;
       set({ error: api.asError(e), loading: false });
@@ -180,6 +214,8 @@ async function loadCredits(accountIds: string[], force: boolean, silent: boolean
   if (ids.length === 0) return;
 
   const state = useAccountsStore.getState();
+  // 仅会话关联模式：任何积分查询（自动或手动）都不发请求。
+  if (state.sessionOnly) return;
   const toFetch = force
     ? ids
     : ids.filter((id) => state.creditMap[id] === undefined && !creditInflight.has(id));

@@ -185,6 +185,7 @@ export default function AccountsPage() {
     refreshCredits,
     clientStatus,
     setClientStatus,
+    sessionOnly,
   } = useAccountsStore();
   const [oauthOpen, setOauthOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
@@ -249,20 +250,24 @@ export default function AccountsPage() {
   const checkinAvailable = variantSupportsCheckin(variant);
   /** 旅行 chip 与旅行状态轮询只在自动旅行开启后生效（配置未读到 = 未开启）。 */
   const autoTravelEnabled = travelAvailable && autoTravelConfig?.enabled === true;
-  /** 刷新按钮文案：国际版没有签到接口，只刷新积分。 */
-  const refreshCreditsLabel = checkinAvailable ? "刷新全部账号积分并签到（仅在签到时间段内签到；忽略已关闭自动签到的账号）" : "刷新全部账号积分";
+  /** 刷新按钮文案：国际版没有签到接口，只刷新积分；仅会话关联模式下停用。 */
+  const refreshCreditsLabel = sessionOnly
+    ? "仅会话关联模式已开启：已停用积分刷新与签到"
+    : checkinAvailable
+      ? "刷新全部账号积分并签到（仅在签到时间段内签到；忽略已关闭自动签到的账号）"
+      : "刷新全部账号积分";
   /** 关闭自动签到的账号 id（配置未读到/读取失败 = 空名单）。 */
   const excludedCheckinIds = useMemo(
     () => new Set(autoCheckinConfig?.excluded_account_ids ?? []),
     [autoCheckinConfig],
   );
-  /** 今日签到状态只查未关闭自动签到的账号；配置就绪前不发请求。 */
+  /** 今日签到状态只查未关闭自动签到的账号；配置就绪前不发请求，仅会话关联模式下不查。 */
   const autoCheckinAccountIds = useMemo(() => {
-    if (!checkinAvailable || !autoCheckinSettled) return [];
+    if (sessionOnly || !checkinAvailable || !autoCheckinSettled) return [];
     return visibleAccounts
       .filter((account) => !excludedCheckinIds.has(account.id))
       .map((account) => account.id);
-  }, [visibleAccounts, checkinAvailable, autoCheckinSettled, excludedCheckinIds]);
+  }, [visibleAccounts, checkinAvailable, autoCheckinSettled, excludedCheckinIds, sessionOnly]);
   /** 紧凑模式：卡片更小、同屏更多列；默认开启，持久化到 localStorage */
   const [compact, setCompact] = useState<boolean>(() => {
     try {
@@ -409,9 +414,9 @@ export default function AccountsPage() {
     };
   }, [accounts.length, variant, enabledTools]);
 
-  // 配置就绪后查询未关闭自动签到的账号；国际版没有签到接口，不查询状态。
+  // 配置就绪后查询未关闭自动签到的账号；国际版没有签到接口，仅会话关联模式下也不查询。
   useEffect(() => {
-    if (!autoCheckinAccountIds.length) return;
+    if (sessionOnly || !autoCheckinAccountIds.length) return;
     let cancelled = false;
     void fetchTodayCheckinMap(
       autoCheckinAccountIds,
@@ -424,7 +429,7 @@ export default function AccountsPage() {
     return () => {
       cancelled = true;
     };
-  }, [autoCheckinAccountIds]);
+  }, [autoCheckinAccountIds, sessionOnly]);
 
   // 自动旅行配置（只读）：只用于决定账号卡片是否展示旅行 chip、是否轮询旅行状态。
   // 读取失败静默按未开启处理（不展示 chip、不发状态请求），不打扰用户。
@@ -460,7 +465,7 @@ export default function AccountsPage() {
   useVisibleInterval(
     () => void loadTravelMap(travelAccountIds),
     TRAVEL_REFRESH_INTERVAL_MS,
-    autoTravelEnabled && travelAccountIds.length > 0,
+    !sessionOnly && autoTravelEnabled && travelAccountIds.length > 0,
   );
 
   /**
@@ -581,10 +586,11 @@ export default function AccountsPage() {
   }, [pageActive]);
 
   // 只给尚未缓存的账号拉积分；切回首页不重复请求。点「刷新积分」才强制更新。
+  // 仅会话关联模式：不自动查询积分；关闭该模式后本 effect 会重新运行。
   useEffect(() => {
-    if (!visibleAccounts.length) return;
+    if (sessionOnly || !visibleAccounts.length) return;
     void ensureCredits(visibleAccounts.map((account) => account.id));
-  }, [visibleAccounts, ensureCredits]);
+  }, [visibleAccounts, ensureCredits, sessionOnly]);
 
   /** 导出完成提示（含安全提醒；仅账号信息模式无凭据风险）。 */
   function onExported(count: number, includeTokens: boolean) {
@@ -648,6 +654,10 @@ export default function AccountsPage() {
   }
 
   async function onCheckin(a: AccountMeta) {
+    if (sessionOnly) {
+      toast.info("仅会话关联模式已开启，签到已停用");
+      return;
+    }
     try {
       const res = await api.checkin(a.id);
       const label =
@@ -672,6 +682,10 @@ export default function AccountsPage() {
   }
 
   async function onRefresh(a: AccountMeta) {
+    if (sessionOnly) {
+      toast.info("仅会话关联模式已开启，Token 刷新已停用");
+      return;
+    }
     try {
       const res = await api.refreshAccountToken(a.id);
       const label = displayName(a);
@@ -688,6 +702,10 @@ export default function AccountsPage() {
 
   /** 刷新附带的签到遵守账号开关与签到时间段；所有账号照常刷新积分，提示实际忽略/未到时间段数量。 */
   async function onRefreshCredits() {
+    if (sessionOnly) {
+      toast.info("仅会话关联模式已开启，已停用积分刷新与签到");
+      return;
+    }
     if (!visibleAccounts.length || refreshingCredits || checkinAllRunning) return;
     setCheckinAllRunning(true);
     const ids = visibleAccounts.map((account) => account.id);
@@ -1086,7 +1104,7 @@ export default function AccountsPage() {
                         variant="ghost"
                         size="icon"
                         className="size-9 rounded-lg"
-                        disabled={refreshingCredits || checkinAllRunning || visibleAccounts.length === 0}
+                        disabled={sessionOnly || refreshingCredits || checkinAllRunning || visibleAccounts.length === 0}
                         onClick={() => void onRefreshCredits()}
                         aria-label={refreshCreditsLabel}
                       >
@@ -1133,9 +1151,10 @@ export default function AccountsPage() {
                 onShowInfo={setInfoTarget}
                 onCheckin={checkinAvailable ? onCheckin : undefined}
                 onRefresh={onRefresh}
-                todayCheckedIn={checkinMap[a.id]}
-                autoCheckinAllowed={checkinAvailable && autoCheckinSettled ? !excludedCheckinIds.has(a.id) : undefined}
-                travelStatus={autoTravelEnabled ? travelMap[a.id] : undefined}
+                sessionOnly={sessionOnly}
+                todayCheckedIn={sessionOnly ? undefined : checkinMap[a.id]}
+                autoCheckinAllowed={sessionOnly ? undefined : checkinAvailable && autoCheckinSettled ? !excludedCheckinIds.has(a.id) : undefined}
+                travelStatus={!sessionOnly && autoTravelEnabled ? travelMap[a.id] : undefined}
                 rateLimits={rateLimitEnabled ? rateLimitMap[a.id] : undefined}
                 credit={creditMap[a.id]}
                 creditLoading={creditLoadingMap[a.id]}

@@ -118,6 +118,8 @@ type Route = { method: "GET" | "POST"; path: string };
 const ROUTES: Record<string, Route> = {
   get_status: { method: "GET", path: "/api/status" },
   get_accounts: { method: "GET", path: "/api/accounts" },
+  get_session_only_mode: { method: "GET", path: "/api/session-only" },
+  set_session_only_mode: { method: "POST", path: "/api/session-only" },
   get_codebuddy_cli_status: { method: "GET", path: "/api/codebuddy-cli/status" },
   install_codebuddy_cli_helper: { method: "POST", path: "/api/codebuddy-cli/install-helper" },
   switch_codebuddy_cli_account: { method: "POST", path: "/api/codebuddy-cli/switch" },
@@ -287,6 +289,19 @@ export function getStatus(variant?: WbVariant): Promise<AppStatus> {
 /** 返回全部档位的账号，由调用方按 `variant` 过滤。 */
 export function getAccounts(): Promise<{ accounts: AccountMeta[] }> {
   return call("get_accounts");
+}
+
+/** 仅会话关联模式：开启时停用 Token 刷新与自动积分/签到/旅行任务。 */
+export interface SessionOnlyConfig {
+  enabled: boolean;
+}
+
+export function getSessionOnlyMode(): Promise<SessionOnlyConfig> {
+  return call("get_session_only_mode");
+}
+
+export function setSessionOnlyMode(enabled: boolean): Promise<SessionOnlyConfig> {
+  return call("set_session_only_mode", { enabled });
 }
 
 export function getCodebuddyCliStatus(): Promise<CodeBuddyCliStatus> {

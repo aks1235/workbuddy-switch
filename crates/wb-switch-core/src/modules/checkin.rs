@@ -33,7 +33,7 @@ use crate::modules::account::{
 };
 use crate::modules::config::{
     add_checkin_log, http_request, is_route_missing, load_checkin_config, load_checkin_logs,
-    now_ms, parse_clock, RunFlagGuard, CHECKIN_API_PREFIX,
+    now_ms, parse_clock, session_only_mode_enabled, RunFlagGuard, CHECKIN_API_PREFIX,
 };
 use crate::modules::refresh::{self, ensure_fresh_token, refresh_account_token};
 use crate::modules::variant::WbVariant;
@@ -182,6 +182,12 @@ async fn checkin_request_once(path: &str, account: &Value, variant: WbVariant) -
 /// 401/403（鉴权）、10085（网关指纹拦截）、`code=-1`（传输错误）都必须原样返回：
 /// 它们不是路径问题，回落只会掩盖真因并多打一次无意义的请求。
 async fn checkin_request(suffix: &str, account: &Value) -> Value {
+    if session_only_mode_enabled() {
+        return json!({
+            "code": -2,
+            "message": "已开启仅会话关联模式，签到与状态查询已停用",
+        });
+    }
     let variant = variant_of(account);
     let paths = variant.billing_paths(&format!("{CHECKIN_API_PREFIX}{suffix}"));
     let mut last = json!({"code": -1, "message": "无可用签到路径"});
@@ -317,6 +323,10 @@ fn decide_from_status(status: &Value) -> StatusDecision {
 
 /// 对单个账号执行完整签到流程：惰性刷新 → 查状态 → 未签到时提交 → 写提交日志。
 pub async fn checkin_account(account: &Value) -> Value {
+    if session_only_mode_enabled() {
+        // 仅会话关联模式：自动周期、一键签到与单账号签到统一跳过，不发任何请求。
+        return json!({"result": "skipped", "reason": "session_only"});
+    }
     let Some(_account_guard) = AccountRunGuard::try_acquire(account) else {
         return json!({"result": "error", "error": "该账号正在签到，请稍后再试"});
     };
@@ -715,6 +725,9 @@ pub async fn run_checkin_cycle(_mode: CheckinCycleMode) -> Value {
     let Some(_guard) = RunFlagGuard::try_acquire(&CHECKIN_RUNNING) else {
         return json!({"status": "skipped", "reason": "already_running"});
     };
+    if session_only_mode_enabled() {
+        return json!({"status": "skipped", "reason": "session_only"});
+    }
     let cfg = load_checkin_config();
     if cfg.get("enabled").and_then(|v| v.as_bool()) != Some(true) {
         return json!({"status": "disabled"});
@@ -864,6 +877,9 @@ pub async fn run_checkin_all(variant: Option<WbVariant>, respect_window: bool) -
     let Some(_guard) = RunFlagGuard::try_acquire(&CHECKIN_RUNNING) else {
         return json!({"accounts": [], "status": "skipped", "reason": "already_running"});
     };
+    if session_only_mode_enabled() {
+        return json!({"accounts": [], "status": "skipped", "reason": "session_only"});
+    }
     let cfg = load_checkin_config();
     let accounts: Vec<Value> = load_accounts()
         .into_iter()

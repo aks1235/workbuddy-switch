@@ -61,6 +61,10 @@ pub fn router() -> Router {
     Router::new()
         .route("/api/status", get(api_status))
         .route("/api/accounts", get(api_accounts))
+        .route(
+            "/api/session-only",
+            get(api_session_only).post(api_set_session_only),
+        )
         .route("/api/codebuddy-cli/status", get(api_codebuddy_cli_status))
         .route(
             "/api/codebuddy-cli/install-helper",
@@ -1579,7 +1583,26 @@ async fn api_save_travel_config(Json(body): Json<Value>) -> Response {
     }
 }
 
+/// GET /api/session-only —— 仅会话关联模式（禁用 Token 刷新与自动任务）。
+async fn api_session_only() -> Response {
+    json_ok(config::session_only_status())
+}
+
+/// POST /api/session-only —— 保存仅会话关联模式（`{ "enabled": bool }`）。
+async fn api_set_session_only(Json(body): Json<Value>) -> Response {
+    match config::save_session_only_config(&body) {
+        Ok(saved) => json_ok(saved),
+        Err(e) => json_err(e.to_string(), StatusCode::BAD_REQUEST),
+    }
+}
+
 async fn api_refresh_token(Json(body): Json<Value>) -> Response {
+    if config::session_only_mode_enabled() {
+        return json_err(
+            refresh::SESSION_ONLY_REFRESH_BLOCKED.to_string(),
+            StatusCode::BAD_REQUEST,
+        );
+    }
     let id = body.get("accountId").and_then(|v| v.as_str()).unwrap_or("");
     let Some(acc) = account::find_account(id) else {
         return json_err("账号不存在".to_string(), StatusCode::BAD_REQUEST);

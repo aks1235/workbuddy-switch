@@ -15,8 +15,8 @@ use crate::modules::account::{
 };
 use crate::modules::config::{
     http_request, load_checkin_config, load_travel_cache, load_travel_config, now_ms, now_secs,
-    save_travel_cache, with_travel_cache_lock, RunFlagGuard, TRAVEL_API_PREFIX,
-    WORKBUDDY_API_ENDPOINT,
+    save_travel_cache, session_only_mode_enabled, with_travel_cache_lock, RunFlagGuard,
+    TRAVEL_API_PREFIX, WORKBUDDY_API_ENDPOINT,
 };
 use crate::modules::refresh::{self, ensure_fresh_token, refresh_account_token};
 
@@ -104,6 +104,13 @@ fn is_unauthorized(resp: &Value) -> bool {
 
 /// 发旅行接口请求；遇到未授权且存在 refresh token 时刷新一次并重试。
 async fn travel_request(path: &str, method: &str, body: Option<Value>, account: &Value) -> Value {
+    if session_only_mode_enabled() {
+        // 仅会话关联模式：旅行相关请求统一短路，不触发惰性刷新或 401 重试刷新。
+        return json!({
+            "code": -2,
+            "message": "已开启仅会话关联模式，旅行相关请求已停用",
+        });
+    }
     // 加密信封 / 原生加密态 / 已失效凭据统一短路：不发空 Bearer 或旧明文 token，
     // 直接给出可读错误（issue #94）。
     if let Some(err) = refresh::plaintext_credential_block_reason(account) {
@@ -857,6 +864,9 @@ pub async fn run_travel_cycle() -> Value {
     let Some(_guard) = RunFlagGuard::try_acquire(&TRAVEL_RUNNING) else {
         return json!({"status": "skipped", "reason": "already_running"});
     };
+    if session_only_mode_enabled() {
+        return json!({"status": "skipped", "reason": "session_only"});
+    }
     let cfg = load_travel_config();
     if cfg.get("enabled").and_then(Value::as_bool) != Some(true) {
         return json!({"status": "disabled"});
@@ -921,6 +931,9 @@ pub async fn run_travel_claim_cycle() -> Value {
     let Some(_guard) = RunFlagGuard::try_acquire(&TRAVEL_CLAIM_RUNNING) else {
         return json!({"status": "skipped", "reason": "already_running"});
     };
+    if session_only_mode_enabled() {
+        return json!({"status": "skipped", "reason": "session_only"});
+    }
     let mut cache = load_travel_cache();
     let Some(results) = cache.get_mut("results").and_then(Value::as_object_mut) else {
         return json!({"status": "skipped", "reason": "nothing-to-claim"});
@@ -989,6 +1002,9 @@ fn display_label(same_day: bool, result: &Value) -> &'static str {
 /// 到点仍卡在 traveling 的缓存，按官方 status 再对一次。
 /// 官网 idle + daily_limit_reached 会落成已结束，避免卡片一直显示「即将到达」。
 pub async fn reconcile_due_travel(account_id: Option<&str>) {
+    if session_only_mode_enabled() {
+        return;
+    }
     let cache = load_travel_cache();
     let Some(results) = cache_results(&cache) else {
         return;

@@ -694,6 +694,98 @@ pub fn set_rate_limit_hook_opt_out_at(path: &Path, opt_out: bool) -> std::io::Re
 }
 
 // ---------------------------------------------------------------------------
+// 仅会话关联模式（禁用 Token 刷新与自动任务）
+// ---------------------------------------------------------------------------
+
+/// 仅会话关联模式配置：`{ "enabled": bool }`，默认开启。
+///
+/// 开启后 WorkBuddy 账号只做本地快照、切换与会话关联：不调用刷新接口，
+/// 不运行保活 / 自动签到 / 自动旅行 / 自动轮换，积分、签到与旅行请求直接跳过。
+pub fn session_only_config_file() -> PathBuf {
+    store_dir().join("session_only.json")
+}
+
+pub fn default_session_only_config() -> Value {
+    json!({ "enabled": true })
+}
+
+fn parse_session_only_config(text: &str) -> Value {
+    let mut cfg = default_session_only_config();
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(text) {
+        if let Some(enabled) = map.get("enabled").and_then(Value::as_bool) {
+            cfg["enabled"] = json!(enabled);
+        }
+    }
+    cfg
+}
+
+pub fn load_session_only_config_at(path: &Path) -> Value {
+    std::fs::read_to_string(path)
+        .map(|text| parse_session_only_config(&text))
+        .unwrap_or_else(|_| default_session_only_config())
+}
+
+pub fn load_session_only_config() -> Value {
+    load_session_only_config_at(&session_only_config_file())
+}
+
+/// 进程内开关：核心库（含单测）默认关闭该模式，由宿主启动时调用
+/// [`init_session_only_mode`] 按磁盘配置初始化；保存配置时同步更新。
+static SESSION_ONLY_MODE: AtomicBool = AtomicBool::new(false);
+
+/// 仅会话关联模式是否生效（所有刷新与自动任务的统一闸门）。
+pub fn session_only_mode_enabled() -> bool {
+    SESSION_ONLY_MODE.load(Ordering::Relaxed)
+}
+
+/// 按本地配置初始化进程内开关，返回初始化后的状态。
+pub fn init_session_only_mode() -> bool {
+    let enabled = load_session_only_config()
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    SESSION_ONLY_MODE.store(enabled, Ordering::SeqCst);
+    enabled
+}
+
+/// 读取当前配置并把进程内开关与磁盘对齐。
+pub fn session_only_status() -> Value {
+    let cfg = load_session_only_config();
+    let enabled = cfg.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+    SESSION_ONLY_MODE.store(enabled, Ordering::SeqCst);
+    cfg
+}
+
+pub fn save_session_only_config_at(path: &Path, cfg: &Value) -> std::io::Result<Value> {
+    let enabled = cfg
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| {
+            load_session_only_config_at(path)
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true)
+        });
+    let merged = json!({ "enabled": enabled });
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let content = serde_json::to_string_pretty(&merged).unwrap_or_default();
+    atomic_write(path, &content)?;
+    Ok(merged)
+}
+
+pub fn save_session_only_config(cfg: &Value) -> std::io::Result<Value> {
+    let saved = save_session_only_config_at(&session_only_config_file(), cfg)?;
+    let enabled = saved
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    SESSION_ONLY_MODE.store(enabled, Ordering::SeqCst);
+    Ok(saved)
+}
+
+// ---------------------------------------------------------------------------
 // 自动轮换配置 / 日志（CodeBuddy CLI 账号轮换）
 // ---------------------------------------------------------------------------
 
@@ -1964,6 +2056,45 @@ mod tests {
                 .and_then(Value::as_bool),
             Some(true)
         );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 仅会话关联模式：缺省 / 损坏默认开启；显式 false 才关闭；保存只保留 enabled。
+    #[test]
+    fn session_only_mode_defaults_enabled_and_roundtrips() {
+        let dir =
+            std::env::temp_dir().join(format!("wb-switch-session-only-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session_only.json");
+
+        // 文件缺失 / 损坏 / 类型不符 → 默认开启（安全优先）。
+        assert_eq!(load_session_only_config_at(&path)["enabled"], json!(true));
+        for broken in ["not-json", "{}", r#"{"enabled":"no"}"#] {
+            std::fs::write(&path, broken).unwrap();
+            assert_eq!(
+                load_session_only_config_at(&path)["enabled"],
+                json!(true),
+                "损坏内容应回落为开启: {broken}"
+            );
+        }
+
+        // 显式关闭可落盘并读回。
+        let saved =
+            save_session_only_config_at(&path, &json!({"enabled": false, "extra": 1})).unwrap();
+        assert_eq!(saved, json!({"enabled": false}));
+        let raw: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw, json!({"enabled": false}));
+        assert_eq!(load_session_only_config_at(&path)["enabled"], json!(false));
+
+        // 重新开启。
+        let saved = save_session_only_config_at(&path, &json!({"enabled": true})).unwrap();
+        assert_eq!(saved, json!({"enabled": true}));
+        assert_eq!(load_session_only_config_at(&path)["enabled"], json!(true));
+
+        // 缺少 enabled 字段时保留既有值。
+        let kept = save_session_only_config_at(&path, &json!({})).unwrap();
+        assert_eq!(kept["enabled"], json!(true));
 
         std::fs::remove_dir_all(&dir).ok();
     }

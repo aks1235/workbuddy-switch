@@ -55,43 +55,60 @@ pub(crate) fn notify_codebuddy_cli_updated(app: &tauri::AppHandle) {
     }
 }
 
+const SESSION_ONLY_POLL_INTERVAL: Duration = Duration::from_secs(30);
+
 /// 后台循环：自动签到启动即核验，之后按 core 计算的下一轮延迟睡眠（未设置
 /// 签到时间段时固定 30 分钟）；自动轮换每 30 秒检查；每天一次保活；
 /// 限额 hook 信号每秒轮询一次（入账即通知前端）；限额 hook 启动时后台默认接入。
+///
+/// 仅会话关联模式开启时，自动签到 / 旅行 / 轮换 / 保活全部暂停（每 30 秒检查
+/// 一次开关，关闭后自动恢复）；仍然保留活跃 `.info` 快照捕获。
 fn spawn_background_loops(app: tauri::AppHandle) {
     let rotate_app = app.clone();
     tauri::async_runtime::spawn(async move {
         if let Err(error) = modules::config::compact_checkin_logs() {
             eprintln!("[签到] 历史日志整理失败: {error}");
         }
-        let _ =
-            modules::checkin::run_checkin_cycle(modules::checkin::CheckinCycleMode::StartupVerify)
-                .await;
+        let mut startup_pending = true;
         loop {
+            if modules::config::session_only_mode_enabled() {
+                tokio::time::sleep(SESSION_ONLY_POLL_INTERVAL).await;
+                startup_pending = true;
+                continue;
+            }
+            let mode = if startup_pending {
+                modules::checkin::CheckinCycleMode::StartupVerify
+            } else {
+                modules::checkin::CheckinCycleMode::PeriodicRecovery
+            };
+            startup_pending = false;
+            let _ = modules::checkin::run_checkin_cycle(mode).await;
             tokio::time::sleep(modules::checkin::next_cycle_delay()).await;
-            let _ = modules::checkin::run_checkin_cycle(
-                modules::checkin::CheckinCycleMode::PeriodicRecovery,
-            )
-            .await;
         }
     });
 
     // 派猫猫旅行：启动即派发，之后周期性补派（并重试 no-buddy / 瞬时错误）。
     // 档位过滤在 core（`travel_capable_accounts`）：不支持成长中心的档位不会发请求。
     tauri::async_runtime::spawn(async move {
-        let _ = modules::travel::run_travel_cycle().await;
         loop {
-            tokio::time::sleep(modules::travel::TRAVEL_RETRY_INTERVAL).await;
+            if modules::config::session_only_mode_enabled() {
+                tokio::time::sleep(SESSION_ONLY_POLL_INTERVAL).await;
+                continue;
+            }
             let _ = modules::travel::run_travel_cycle().await;
+            tokio::time::sleep(modules::travel::TRAVEL_RETRY_INTERVAL).await;
         }
     });
 
     // 旅行领取：启动立刻查一轮（避免重启后空等 15 分钟漏领），之后按周期检查。
     tauri::async_runtime::spawn(async move {
-        let _ = modules::travel::run_travel_claim_cycle().await;
         loop {
-            tokio::time::sleep(modules::travel::TRAVEL_CLAIM_INTERVAL).await;
+            if modules::config::session_only_mode_enabled() {
+                tokio::time::sleep(SESSION_ONLY_POLL_INTERVAL).await;
+                continue;
+            }
             let _ = modules::travel::run_travel_claim_cycle().await;
+            tokio::time::sleep(modules::travel::TRAVEL_CLAIM_INTERVAL).await;
         }
     });
 
@@ -101,31 +118,33 @@ fn spawn_background_loops(app: tauri::AppHandle) {
         let mut last_keepalive_day = String::new();
         let mut last_rotate_at: i64 = 0;
         loop {
-            // 自动轮换（CodeBuddy CLI）：按配置间隔执行
-            let rotate_cfg = modules::config::load_auto_rotate_config();
-            if rotate_cfg.get("enabled").and_then(|v| v.as_bool()) == Some(true) {
-                let interval_minutes = rotate_cfg
-                    .get("check_interval_minutes")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(5)
-                    .max(1);
-                let now = modules::config::now_ms();
-                if now - last_rotate_at >= interval_minutes * 60_000 {
-                    last_rotate_at = now;
-                    let result = modules::rotate::run_rotate_cycle().await;
-                    deliver_rotate_notify(&rotate_app, &result);
+            if !modules::config::session_only_mode_enabled() {
+                // 自动轮换（CodeBuddy CLI）：按配置间隔执行
+                let rotate_cfg = modules::config::load_auto_rotate_config();
+                if rotate_cfg.get("enabled").and_then(|v| v.as_bool()) == Some(true) {
+                    let interval_minutes = rotate_cfg
+                        .get("check_interval_minutes")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(5)
+                        .max(1);
+                    let now = modules::config::now_ms();
+                    if now - last_rotate_at >= interval_minutes * 60_000 {
+                        last_rotate_at = now;
+                        let result = modules::rotate::run_rotate_cycle().await;
+                        deliver_rotate_notify(&rotate_app, &result);
+                    }
                 }
-            }
-            let today = modules::checkin::date_str(None);
-            if today != last_keepalive_day {
-                last_keepalive_day = today;
-                // 保活会批量改写 `access_token` 并同步回 settings.json，期间前端若拉到
-                // 状态会读到「账号库已换新、settings 未跟上」的中间态。刷新前后各广播
-                // 一次：先让前端把已显示的旧判断标记为「同步中」，刷新完再让它重读，
-                // 避免误判的告警滞留在页面上。
-                notify_codebuddy_cli_updated(&rotate_app);
-                let _ = modules::refresh::run_keepalive_cycle().await;
-                notify_codebuddy_cli_updated(&rotate_app);
+                let today = modules::checkin::date_str(None);
+                if today != last_keepalive_day {
+                    last_keepalive_day = today;
+                    // 保活会批量改写 `access_token` 并同步回 settings.json，期间前端若拉到
+                    // 状态会读到「账号库已换新、settings 未跟上」的中间态。刷新前后各广播
+                    // 一次：先让前端把已显示的旧判断标记为「同步中」，刷新完再让它重读，
+                    // 避免误判的告警滞留在页面上。
+                    notify_codebuddy_cli_updated(&rotate_app);
+                    let _ = modules::refresh::run_keepalive_cycle().await;
+                    notify_codebuddy_cli_updated(&rotate_app);
+                }
             }
             tokio::time::sleep(Duration::from_secs(30)).await;
         }
@@ -210,6 +229,9 @@ pub fn run() {
             }
             // README 截图模式只渲染前端虚构数据，禁止读取账号后执行签到、轮换或保活。
             if !is_screenshot_demo() {
+                // 先按本地配置初始化仅会话关联模式闸门（默认开启），再启动后台循环；
+                // 确保打开应用时不会触发任何 Token 刷新或自动任务。
+                modules::config::init_session_only_mode();
                 spawn_background_loops(app.handle().clone());
             }
             Ok(())
@@ -294,6 +316,8 @@ pub fn run() {
             commands::get_auto_travel_config,
             commands::save_auto_travel_config,
             commands::refresh_account_token,
+            commands::get_session_only_mode,
+            commands::set_session_only_mode,
             commands::get_auto_rotate_config,
             commands::save_auto_rotate_config,
             commands::rotate_status,
