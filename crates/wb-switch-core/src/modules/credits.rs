@@ -16,7 +16,7 @@ use crate::modules::config::{
     CHECKIN_API_PREFIX, WORKBUDDY_API_ENDPOINT,
 };
 use crate::modules::credit_usage;
-use crate::modules::refresh::{self, ensure_fresh_token, refresh_account_token};
+use crate::modules::refresh::{self, ensure_fresh_token};
 use crate::modules::variant::WbVariant;
 
 /// 旧资源接口路径后缀（按档位生成完整候选，见 `WbVariant::billing_paths`）。
@@ -396,15 +396,6 @@ pub async fn authenticated_post(account: &Value, url: &str, body: Value) -> Valu
         } else {
             working_account = synced;
         }
-        if !working_account
-            .get("refresh_token")
-            .and_then(|value| value.as_str())
-            .unwrap_or("")
-            .is_empty()
-        {
-            working_account = refresh_account_token(working_account).await;
-            response = post_with_account(&working_account, url, body).await;
-        }
     }
 
     response
@@ -619,31 +610,13 @@ async fn fetch_new_resource_responses(account: &Value) -> NewResourceResponses {
         working_account = synced;
     }
 
-    let can_refresh = working_account
-        .get("refresh_token")
-        .and_then(Value::as_str)
-        .is_some_and(|token| !token.trim().is_empty());
-    if !can_refresh {
-        return NewResourceResponses {
-            account: working_account,
-            summary,
-            paid,
-            free,
-            refresh_attempted: false,
-        };
-    }
-    let refreshed = refresh_account_token(working_account).await;
-    let (summary, paid, free) = tokio::join!(
-        retry_new_response_if_unauthorized(&refreshed, summary, &summary_paths, summary_body),
-        retry_new_response_if_unauthorized(&refreshed, paid, &paid_paths, paid_body),
-        retry_new_response_if_unauthorized(&refreshed, free, &free_paths, free_body),
-    );
+    // 本地明文重试后仍未授权：直接返回未授权结果，不自动刷新 refresh token（避免顶号）。
     NewResourceResponses {
-        account: refreshed,
+        account: working_account,
         summary,
         paid,
         free,
-        refresh_attempted: true,
+        refresh_attempted: false,
     }
 }
 
@@ -827,8 +800,8 @@ pub async fn get_credit_expiry(account: &Value) -> Value {
             "已开启仅会话关联模式，积分查询已停用；可在设置中关闭该模式".to_string(),
         );
     }
-    // 加密信封 / 原生加密态 / 已失效凭据统一短路：明文解不出来或旧链已失效时，
-    // 任何请求都只会换回网关 401；本入口同时覆盖新三路接口与旧接口回退两条链路。
+    // 加密信封、缺明文 token 或明文 token 已过期时短路；未过期明文 token 正常请求，
+    // 401 也不自动刷新 refresh token（避免轮换共享链导致 WorkBuddy 掉登录）。
     if let Some(error) = refresh::plaintext_credential_block_reason(account) {
         return credit_error_result(account, error);
     }
@@ -863,8 +836,8 @@ pub async fn get_credit_expiry(account: &Value) -> Value {
         return credit_result(account, resources, now);
     }
 
-    // 旧接口回退必须复用三路请求已刷新过的账号，避免再次拿原始 refresh token
-    // 发起第二次刷新并把刚落盘的新 token 覆盖成失效状态。
+    // 旧接口回退复用三路请求吸收过的最新明文账号；401 只做一次本地明文同步重试，
+    // 不再自动刷新 refresh token，避免顶掉 WorkBuddy 原生登录态。
     let mut fallback_account = responses.account;
     let mut response = fetch_legacy_user_resource(&fallback_account).await;
     if is_unauthorized(&response) && !responses.refresh_attempted {
@@ -872,50 +845,20 @@ pub async fn get_credit_expiry(account: &Value) -> Value {
         if refresh::auth_tokens_differ(&fallback_account, &synced) {
             fallback_account = synced;
             response = fetch_legacy_user_resource(&fallback_account).await;
-        } else {
-            fallback_account = synced;
-        }
-        if is_unauthorized(&response)
-            && !fallback_account
-                .get("refresh_token")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .is_empty()
-        {
-            // 新接口没有触发过 401 刷新时，仍保留旧接口原有的一次重试能力；
-            // 若新接口已刷新过，则禁止这里再次刷新，保证一次查询最多一次 401 refresh。
-            fallback_account = refresh_account_token(fallback_account).await;
-            response = fetch_legacy_user_resource(&fallback_account).await;
         }
     }
     legacy_credit_result(account, &response, now)
 }
 
-/// 单接口档位（国际版）的取数：旧接口自带完整鉴权链路。
-///
-/// 不能复用「三路已刷新账号」的前提——国际版不经过 `fetch_new_resource_responses`，
-/// 必须自己完成惰性刷新与 401 后最多一次的 token 刷新。
+/// 单接口档位（国际版）的取数：本地明文同步后直接请求，401 只做本地明文重试、不刷 token。
 async fn fetch_legacy_credit(account: &Value, now: i64) -> Value {
     let config = load_checkin_config();
-    let mut working_account = ensure_fresh_token(account.clone(), &config).await;
+    let working_account = ensure_fresh_token(account.clone(), &config).await;
     let mut response = fetch_legacy_user_resource(&working_account).await;
     if is_unauthorized(&response) {
         let synced = refresh::adopt_live_plain_tokens(&working_account);
         if refresh::auth_tokens_differ(&working_account, &synced) {
-            working_account = synced;
-            response = fetch_legacy_user_resource(&working_account).await;
-        } else {
-            working_account = synced;
-        }
-        if is_unauthorized(&response)
-            && !working_account
-                .get("refresh_token")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .is_empty()
-        {
-            working_account = refresh_account_token(working_account).await;
-            response = fetch_legacy_user_resource(&working_account).await;
+            response = fetch_legacy_user_resource(&synced).await;
         }
     }
     legacy_credit_result(account, &response, now)

@@ -35,7 +35,7 @@ use crate::modules::config::{
     add_checkin_log, http_request, is_route_missing, load_checkin_config, load_checkin_logs,
     now_ms, parse_clock, session_only_mode_enabled, RunFlagGuard, CHECKIN_API_PREFIX,
 };
-use crate::modules::refresh::{self, ensure_fresh_token, refresh_account_token};
+use crate::modules::refresh::{self, ensure_fresh_token};
 use crate::modules::variant::WbVariant;
 
 static CHECKIN_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -138,39 +138,25 @@ fn skips_refresh_before_retry(variant: WbVariant, resp: &Value) -> bool {
     is_inactive_message(msg)
 }
 
-/// 发单次签到请求；遇到未授权且存在 refresh token 时刷新一次并重试。
+/// 发单次签到请求；遇到未授权时只吸收本地更新的明文 token 重试一次，绝不自动刷新
+/// refresh token（一次性轮换会顶掉 WorkBuddy 原生会话的 refresh token 导致掉登录）。
 async fn checkin_request_once(path: &str, account: &Value, variant: WbVariant) -> Value {
-    // 加密信封 / 原生加密态 / 已失效凭据统一短路：不发空 Bearer 或旧明文 token，
-    // 直接给出可读错误（issue #94）。
+    // 无可用明文 access token 或已过期时短路；未过期明文 token 即使晚于原生加密快照也可用。
     if let Some(err) = refresh::plaintext_credential_block_reason(account) {
         return json!({"code": -2, "message": err});
     }
     let url = format!("{}{path}", variant.api_endpoint());
     let headers = build_auth_headers(account);
     let mut resp = http_request(&url, "POST", Some(json!({})), Some(&headers)).await;
-    // 国际版「未开放 / 已过期」类业务码：直接返回，绝不刷新、绝不重试。
+    // 国际版「未开放 / 已过期」类业务码：直接返回，绝不重试。
     if skips_refresh_before_retry(variant, &resp) {
         return resp;
     }
     if is_unauthorized(&resp) {
-        // 先吸收账号库 / 活跃 `.info` 里可能已经更新的明文凭据直接重试，
-        // 避免在 WorkBuddy 刚刷新过同一 token 链时再轮换一次。
+        // 只吸收账号库 / 活跃 `.info` 里已经更新的明文凭据直接重试一次，不消耗 refresh token。
         let retry_account = refresh::adopt_live_plain_tokens(account);
         if refresh::auth_tokens_differ(account, &retry_account) {
             let headers = build_auth_headers(&retry_account);
-            resp = http_request(&url, "POST", Some(json!({})), Some(&headers)).await;
-            if !is_unauthorized(&resp) {
-                return resp;
-            }
-        }
-        if !retry_account
-            .get("refresh_token")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .is_empty()
-        {
-            let refreshed = refresh_account_token(retry_account).await;
-            let headers = build_auth_headers(&refreshed);
             resp = http_request(&url, "POST", Some(json!({})), Some(&headers)).await;
         }
     }
@@ -1122,7 +1108,7 @@ mod tests {
         assert!(!skips_refresh_before_retry(WbVariant::Cn, &cn_resp));
         assert!(is_unauthorized(&cn_resp));
 
-        // 国际版真正的鉴权失败仍然保留「一次刷新 + 一次重试」。
+        // 国际版真正的鉴权失败不短路（交由本地明文同步重试一次处理，不刷 refresh token）。
         assert!(!skips_refresh_before_retry(
             WbVariant::Ai,
             &json!({"code": 401, "message": "token 失效"})

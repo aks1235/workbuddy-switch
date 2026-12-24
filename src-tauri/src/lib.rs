@@ -137,13 +137,9 @@ fn spawn_background_loops(app: tauri::AppHandle) {
                 let today = modules::checkin::date_str(None);
                 if today != last_keepalive_day {
                     last_keepalive_day = today;
-                    // 保活会批量改写 `access_token` 并同步回 settings.json，期间前端若拉到
-                    // 状态会读到「账号库已换新、settings 未跟上」的中间态。刷新前后各广播
-                    // 一次：先让前端把已显示的旧判断标记为「同步中」，刷新完再让它重读，
-                    // 避免误判的告警滞留在页面上。
-                    notify_codebuddy_cli_updated(&rotate_app);
+                    // 保活仅做本地原生快照捕获，不再后台轮换 refresh token，
+                    // 不会改写 `.info` 或 settings.json，也无需广播中间态。
                     let _ = modules::refresh::run_keepalive_cycle().await;
-                    notify_codebuddy_cli_updated(&rotate_app);
                 }
             }
             tokio::time::sleep(Duration::from_secs(30)).await;
