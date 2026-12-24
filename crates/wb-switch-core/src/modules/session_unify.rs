@@ -131,14 +131,22 @@ fn load_spaces(conn: &Connection, active_only: bool) -> Result<Vec<SpaceInfo>, S
     Ok(rows.filter_map(Result::ok).collect())
 }
 
-fn find_matching_target_space<'a>(targets: &'a [SpaceInfo], source: &SpaceInfo) -> Option<&'a SpaceInfo> {
+fn find_matching_target_space<'a>(
+    targets: &'a [SpaceInfo],
+    source: &SpaceInfo,
+) -> Option<&'a SpaceInfo> {
     let source_name = source.name.trim();
     if !source_name.is_empty() {
         if let Some(hit) = targets.iter().find(|t| t.name.trim() == source_name) {
             return Some(hit);
         }
     }
-    if let Some(folder) = source.folder.as_deref().map(norm_key).filter(|s| !s.is_empty()) {
+    if let Some(folder) = source
+        .folder
+        .as_deref()
+        .map(norm_key)
+        .filter(|s| !s.is_empty())
+    {
         if let Some(hit) = targets
             .iter()
             .find(|t| t.folder.as_deref().map(norm_key).as_deref() == Some(folder.as_str()))
@@ -205,8 +213,11 @@ fn clone_space_for_target(
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!("INSERT INTO spaces ({col_list}) VALUES ({placeholders})");
-    tx.execute(&sql, rusqlite::params_from_iter(values.into_iter().map(|(_, v)| v)))
-        .map_err(|e| format!("创建目标空间失败：{e}"))?;
+    tx.execute(
+        &sql,
+        rusqlite::params_from_iter(values.into_iter().map(|(_, v)| v)),
+    )
+    .map_err(|e| format!("创建目标空间失败：{e}"))?;
     Ok(new_id)
 }
 
@@ -349,8 +360,12 @@ pub(crate) fn unify_db_at(
                 Ok(SessionRow {
                     id: row.get::<_, Option<String>>(0)?.unwrap_or_default(),
                     user_id: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                    space_id: row.get::<_, Option<String>>(2)?.filter(|s| !s.trim().is_empty()),
-                    cwd: row.get::<_, Option<String>>(3)?.filter(|s| !s.trim().is_empty()),
+                    space_id: row
+                        .get::<_, Option<String>>(2)?
+                        .filter(|s| !s.trim().is_empty()),
+                    cwd: row
+                        .get::<_, Option<String>>(3)?
+                        .filter(|s| !s.trim().is_empty()),
                     is_playground: row.get::<_, Option<i64>>(4)?.unwrap_or(0),
                 })
             })
@@ -372,11 +387,7 @@ pub(crate) fn unify_db_at(
                     target_spaces
                         .iter()
                         .find(|t| {
-                            t.folder
-                                .as_deref()
-                                .map(norm_key)
-                                .as_deref()
-                                == Some(cwd_key.as_str())
+                            t.folder.as_deref().map(norm_key).as_deref() == Some(cwd_key.as_str())
                         })
                         .map(|t| t.id.clone())
                 })
@@ -413,7 +424,8 @@ pub(crate) fn unify_db_at(
         stats.sessions_rehomed += 1;
     }
 
-    tx.commit().map_err(|e| format!("提交统一过户事务失败：{e}"))?;
+    tx.commit()
+        .map_err(|e| format!("提交统一过户事务失败：{e}"))?;
     if stats.spaces_created == 0 && stats.sessions_rehomed == 0 {
         // 幂等空跑时清掉这次未产生任何改动的备份，避免每次切号堆积空备份文件。
         if let Some(path) = backup_path {
@@ -448,8 +460,9 @@ fn is_reparse_dir(path: &Path) -> bool {
     };
     #[cfg(windows)]
     {
-        use std::os::windows::fs::FileTypeExt;
-        meta.file_type().is_reparse_point()
+        // FILE_ATTRIBUTE_REPARSE_POINT (0x400)：同时覆盖 NTFS junction 与 symlink。
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0
     }
     #[cfg(not(windows))]
     {
@@ -511,7 +524,10 @@ fn copy_missing_files(from: &Path, to: &Path) -> Result<(), String> {
 
 /// 将 `user-<target_uid>-personal` 对齐到共享个人记忆主目录。
 /// 已是联接时直接跳过；真实目录先补缺复制、再改名备份（.bak-unify-*）后建联接，绝不删除数据。
-pub(crate) fn align_personal_memory_dir(data_root: &Path, target_uid: &str) -> Result<bool, String> {
+pub(crate) fn align_personal_memory_dir(
+    data_root: &Path,
+    target_uid: &str,
+) -> Result<bool, String> {
     let target_uid = target_uid.trim();
     if target_uid.is_empty() {
         return Ok(false);
@@ -529,11 +545,7 @@ pub(crate) fn align_personal_memory_dir(data_root: &Path, target_uid: &str) -> R
         .filter(|p| {
             p.file_name()
                 .and_then(|n| n.to_str())
-                .map(|n| {
-                    n.starts_with("user-")
-                        && n.ends_with("-personal")
-                        && !n.contains(".bak")
-                })
+                .map(|n| n.starts_with("user-") && n.ends_with("-personal") && !n.contains(".bak"))
                 .unwrap_or(false)
         })
         .collect();
@@ -599,10 +611,8 @@ mod tests {
 
     impl TempUnifyDir {
         fn new() -> Self {
-            let root = std::env::temp_dir().join(format!(
-                "wb-switch-unify-{}",
-                uuid::Uuid::new_v4().simple()
-            ));
+            let root = std::env::temp_dir()
+                .join(format!("wb-switch-unify-{}", uuid::Uuid::new_v4().simple()));
             std::fs::create_dir_all(&root).unwrap();
             Self(root)
         }
@@ -682,13 +692,19 @@ mod tests {
 
         // 软删行保持原属主与原 space_id 不动。
         let deleted_uid: String = conn
-            .query_row("SELECT user_id FROM sessions WHERE id='s-3'", [], |r| r.get(0))
+            .query_row("SELECT user_id FROM sessions WHERE id='s-3'", [], |r| {
+                r.get(0)
+            })
             .unwrap();
         assert_eq!(deleted_uid, "u-a");
 
         // s-1 映射到 u-b 名下的 PPT翻译，且 is_playground 清 0。
         let (s1_space, s1_pg): (Option<String>, i64) = conn
-            .query_row("SELECT space_id, is_playground FROM sessions WHERE id='s-1'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_row(
+                "SELECT space_id, is_playground FROM sessions WHERE id='s-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .unwrap();
         let b_ppt_id: String = conn
             .query_row(
@@ -702,13 +718,19 @@ mod tests {
 
         // s-2 按 cwd 匹配到 u-b 的 octopus（忽略末尾斜杠），且清掉 playground。
         let s2_space: Option<String> = conn
-            .query_row("SELECT space_id FROM sessions WHERE id='s-2'", [], |r| r.get(0))
+            .query_row("SELECT space_id FROM sessions WHERE id='s-2'", [], |r| {
+                r.get(0)
+            })
             .unwrap();
         assert_eq!(s2_space.as_deref(), Some("sp-b-oct"));
 
         // s-5 无项目可归属：space_id 保持 NULL，is_playground 保持 1 留在最近。
         let (s5_space, s5_pg): (Option<String>, i64) = conn
-            .query_row("SELECT space_id, is_playground FROM sessions WHERE id='s-5'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_row(
+                "SELECT space_id, is_playground FROM sessions WHERE id='s-5'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .unwrap();
         assert_eq!(s5_space, None);
         assert_eq!(s5_pg, 1);
@@ -721,8 +743,18 @@ mod tests {
         // 幂等：再跑一次不再改任何行、不新增分组。
         drop(conn);
         let second = unify_db_at(&db, &backup_dir, "u-b").unwrap();
-        assert_eq!(second, UnifyDbStats { spaces_created: 0, sessions_rehomed: 0 });
-        assert_eq!(std::fs::read_dir(&backup_dir).unwrap().count(), 1, "空跑备份应自动清理");
+        assert_eq!(
+            second,
+            UnifyDbStats {
+                spaces_created: 0,
+                sessions_rehomed: 0
+            }
+        );
+        assert_eq!(
+            std::fs::read_dir(&backup_dir).unwrap().count(),
+            1,
+            "空跑备份应自动清理"
+        );
     }
 
     #[test]
@@ -742,7 +774,9 @@ mod tests {
         assert_eq!(stats.sessions_rehomed, 1);
         let conn = Connection::open(&db).unwrap();
         let uid: String = conn
-            .query_row("SELECT user_id FROM sessions WHERE id='s1'", [], |r| r.get(0))
+            .query_row("SELECT user_id FROM sessions WHERE id='s1'", [], |r| {
+                r.get(0)
+            })
             .unwrap();
         assert_eq!(uid, "u-new");
     }
