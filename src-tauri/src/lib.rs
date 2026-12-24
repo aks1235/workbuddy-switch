@@ -58,7 +58,7 @@ pub(crate) fn notify_codebuddy_cli_updated(app: &tauri::AppHandle) {
 const SESSION_ONLY_POLL_INTERVAL: Duration = Duration::from_secs(30);
 
 /// 后台循环：自动签到启动即核验，之后按 core 计算的下一轮延迟睡眠（未设置
-/// 签到时间段时固定 30 分钟）；自动轮换每 30 秒检查；每天一次保活；
+/// 签到时间段时固定 30 分钟）；自动轮换每 30 秒检查；每天一次本地快照捕获（不轮换 token）；
 /// 限额 hook 信号每秒轮询一次（入账即通知前端）；限额 hook 启动时后台默认接入。
 ///
 /// 仅会话关联模式开启时，自动签到 / 旅行 / 轮换 / 保活全部暂停（每 30 秒检查
