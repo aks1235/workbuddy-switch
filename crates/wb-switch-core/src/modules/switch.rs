@@ -283,6 +283,33 @@ pub fn switch_account(
     if let Some(latest) = account::find_account(account_id) {
         acc = latest;
     }
+    let mut session_unify_report: Option<Value> = None;
+    if restart {
+        // 统一账号模式：在 WorkBuddy 已关闭、尚未写新认证并重启前，把所有会话与项目
+        // 分组统一过户到目标账号，并自动对齐个人记忆目录联接。一次启动即全部可见。
+        let target_uid = account::get_str(&acc, "uid").unwrap_or_default();
+        if !target_uid.trim().is_empty() {
+            progress("正在统一会话与项目归属到当前账号…");
+            let report = crate::modules::session_unify::unify_for_switch(&target_uid, variant)
+                .map_err(|error| {
+                    format!(
+                        "统一会话归属失败（事务已回滚，未写入新认证、未启动 WorkBuddy）：{error}"
+                    )
+                })?;
+            let moved = report
+                .get("sessions_rehomed")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let spaces_created = report
+                .get("spaces_created")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            progress(&format!(
+                "统一归属完成：过户会话 {moved} 条，补建项目/分组 {spaces_created} 个（无需复制会话）"
+            ));
+            session_unify_report = Some(report);
+        }
+    }
     progress("正在写入认证文件…");
     auth_file::write_account_to_auth_file(&acc, variant)?;
     if restart {
@@ -297,6 +324,9 @@ pub fn switch_account(
         "variant": variant.as_str(),
         "backup": backup.map(|p| p.to_string_lossy().to_string()),
     });
+    if let Some(u) = session_unify_report {
+        result["sessionUnify"] = u;
+    }
     if let Some(c) = copy_report {
         result["sessionCopy"] = c;
     }
