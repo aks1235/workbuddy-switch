@@ -371,30 +371,23 @@ fn is_transport_error(response: &Value) -> bool {
 
 /// 发起需要账号身份的 JSON POST 请求。
 ///
-/// 资源查询和官方用量查询必须共用这条链路：先按现有惰性策略保证 token
-/// 新鲜，遇到未授权时使用 refresh token 重试一次。调用方只拿到上游 JSON，
-/// 不会把认证字段拼进返回值。
+/// 资源查询和官方用量查询必须共用这条链路：先做本地明文同步后直接请求，
+/// 遇到未授权时只吸收本地更新的明文 token 重试一次，不自动刷新 refresh token。
+/// 调用方只拿到上游 JSON，不会把认证字段拼进返回值。
 pub async fn authenticated_post(account: &Value, url: &str, body: Value) -> Value {
-    // 加密信封 / 原生加密态 / 已失效凭据统一短路：不发空 Bearer 或旧明文 token，
-    // 直接给出可读提示（issue #94），避免网关 401 HTML 回显到卡片。
+    // 加密信封、缺明文 token 或明文 token 已过期时短路；未过期明文 token 正常请求。
     if let Some(err) = refresh::plaintext_credential_block_reason(account) {
         return json!({"code": -2, "message": err});
     }
     let config = load_checkin_config();
-    let mut working_account = ensure_fresh_token(account.clone(), &config).await;
+    let working_account = ensure_fresh_token(account.clone(), &config).await;
     let mut response = post_with_account(&working_account, url, body.clone()).await;
 
     if is_unauthorized(&response) {
-        // 先吸收账号库 / 活跃 `.info` 里已经更新的明文凭据直接重试，避免重复轮换。
+        // 吸收账号库 / 活跃 `.info` 里更新的明文凭据直接重试一次，不消耗 refresh token。
         let synced = refresh::adopt_live_plain_tokens(&working_account);
         if refresh::auth_tokens_differ(&working_account, &synced) {
-            working_account = synced;
-            response = post_with_account(&working_account, url, body.clone()).await;
-            if !is_unauthorized(&response) {
-                return response;
-            }
-        } else {
-            working_account = synced;
+            response = post_with_account(&synced, url, body.clone()).await;
         }
     }
 
