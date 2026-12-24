@@ -172,7 +172,14 @@ jobs:
             BUNDLE_ROOT="target/${{ matrix.target }}/release/bundle"
             # cargo cache 会保留旧 NSIS/DMG/AppImage；不清理就会把 0.1.17 一类产物带进 Release。
             rm -rf "$BUNDLE_ROOT"
-            npm run tauri -- build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+            # fork 自编译没有 TAURI_SIGNING_PRIVATE_KEY 时关闭 updater 包生成，
+            # 只产出普通 NSIS 安装包，避免 Tauri 因缺签名私钥报错退出。
+            TAURI_BUILD_ARGS=(build --target "${{ matrix.target }}" --bundles "${{ matrix.bundles }}")
+            if [ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+              echo "TAURI_SIGNING_PRIVATE_KEY not set: building NSIS installer without updater artifacts"
+              TAURI_BUILD_ARGS+=(--config '{"bundle":{"createUpdaterArtifacts":false}}')
+            fi
+            npm run tauri -- "${TAURI_BUILD_ARGS[@]}"
             echo "bundle after build:"
             find "$BUNDLE_ROOT" -type f | sort || true
             if [ "${{ matrix.bundles }}" = "nsis" ]; then
@@ -216,11 +223,16 @@ jobs:
         if: matrix.update_arch != ''
         shell: bash
         env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           UPDATE_OS: ${{ matrix.update_os }}
           UPDATE_ARCH: ${{ matrix.update_arch }}
           UPDATE_ARCHIVE_NAME: ${{ matrix.update_archive_name }}
           BUNDLE_DIR: target/${{ matrix.target }}/release/bundle/${{ matrix.update_bundle }}
         run: |
+          if [ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+            echo "TAURI_SIGNING_PRIVATE_KEY not set: skip updater manifest generation"
+            exit 0
+          fi
           VER="${GITHUB_REF_NAME#v}"
           if ! [[ "$VER" =~ ^[0-9] ]]; then
             VER=$(grep '^version' src-tauri/Cargo.toml | head -1 | sed 's/.*"\(.*\)"/\1/')
