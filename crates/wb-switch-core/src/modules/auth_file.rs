@@ -1,13 +1,14 @@
 //! 官方认证文件 `workbuddy-desktop.info` 的路径与读写（四段 JSON）。
 //!
 //! 对照 server.py `auth_file_path` / `workbuddy_app_path` / `read_auth_file` /
-//! `import_from_auth_file`。切换写入（build_account_obj / build_auth_obj /
-//! write_account_to_auth_file）在阶段 2 随 switch.rs 落地。
+//! `import_from_auth_file`。切换写入只原样恢复 WorkBuddy 原生加密信封快照
+//! （`workbuddy_auth`），不再用账号库明文 token 重建 `.info`，避免写入已在服务端
+//! 失效的旧 SSO 会话导致 WorkBuddy 5.13+ 收到 401 后自动登出。
 
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 
-use crate::modules::account::{get_str, secret_value};
+use crate::modules::account::{get_str, is_envelope, secret_value};
 use crate::modules::config::{atomic_write, backup_dir, now_ms, utc_iso};
 use crate::modules::variant::WbVariant;
 
@@ -258,73 +259,6 @@ pub fn build_account_obj(acc: &Value) -> Value {
     Value::Object(obj)
 }
 
-/// 从账号库记录构造官方 auth 字段。对照 server.py `build_auth_obj`。
-pub fn build_auth_obj(acc: &Value) -> Value {
-    let mut obj: Map<String, Value> = Map::new();
-    let raw = acc.get("auth_raw");
-    if let Some(Value::Object(m)) = raw {
-        let inner = match m.get("auth") {
-            Some(Value::Object(im)) => im.clone(),
-            _ => m.clone(),
-        };
-        obj.extend(inner);
-    }
-    let token_type = acc
-        .get("token_type")
-        .and_then(|v| v.as_str())
-        .unwrap_or("Bearer")
-        .to_string();
-    let expires_at = acc.get("expiresAt").and_then(|v| v.as_i64());
-    let now = now_ms();
-
-    // token 可能是明文字符串或 WorkBuddy 5.6 加密信封：信封必须原样写回，
-    // 由 WorkBuddy 读取时自行解密（同一 keyblob）。降级为空串会静默毁掉登录态。
-    obj.insert(
-        "accessToken".to_string(),
-        secret_value(acc, "access_token").unwrap_or_else(|| json!("")),
-    );
-    obj.insert(
-        "refreshToken".to_string(),
-        secret_value(acc, "refresh_token").unwrap_or_else(|| json!("")),
-    );
-    obj.insert("tokenType".to_string(), token_type.into());
-    obj.insert(
-        "domain".to_string(),
-        get_str(acc, "domain").unwrap_or_default().into(),
-    );
-    obj.insert("lastRefreshTime".to_string(), json!(now));
-    setdefault(
-        &mut obj,
-        "scope",
-        json!("openid profile offline_access email"),
-    );
-
-    if let Some(expires_at) = expires_at {
-        obj.insert("expiresAt".to_string(), json!(expires_at));
-        obj.insert(
-            "expiresIn".to_string(),
-            json!(((expires_at - now) / 1000).max(0)),
-        );
-        let refresh_exp = raw
-            .and_then(|r| r.get("refreshExpiresAt"))
-            .and_then(|v| v.as_i64())
-            .unwrap_or(expires_at);
-        if !obj.contains_key("refreshExpiresAt") {
-            obj.insert("refreshExpiresAt".to_string(), json!(refresh_exp));
-        }
-        obj.insert(
-            "refreshExpiresIn".to_string(),
-            json!(((refresh_exp - now) / 1000).max(0)),
-        );
-    } else {
-        setdefault(&mut obj, "expiresIn", json!(0));
-        setdefault(&mut obj, "refreshExpiresIn", json!(0));
-    }
-    setdefault(&mut obj, "notBeforePolicy", json!(0));
-    setdefault(&mut obj, "sessionState", json!(""));
-    Value::Object(obj)
-}
-
 /// 把账号写入官方认证文件（原子写 + 写后校验）。对照 server.py `write_account_to_auth_file`。
 pub fn write_account_to_auth_file(acc: &Value, variant: WbVariant) -> Result<(), String> {
     write_account_to_auth_file_at(acc, &auth_file_path(variant))
@@ -343,20 +277,43 @@ fn permission_denied_message() -> &'static str {
     }
 }
 
-/// 选择可原样写回目标 `.info` 的官方快照：只有 uid 匹配且快照不旧于账号库明文凭据时才使用，
-/// 以保留 WorkBuddy 自己刷新得到的加密信封，避免切回时用旧明文覆盖成失效登录态。
+/// 判断是否为 WorkBuddy 原生加密信封登录态快照（含非空 refreshToken）。
+/// 只认 `auth.accessToken` 为 `$wbEncrypted` 信封的形态，明文重建快照一律不算。
+pub fn is_native_envelope_snapshot(snapshot: &Value) -> bool {
+    let Some(auth) = snapshot.get("auth") else {
+        return false;
+    };
+    let access_key = if auth.get("accessToken").is_some() {
+        "accessToken"
+    } else {
+        "access_token"
+    };
+    let refresh_key = if auth.get("refreshToken").is_some() {
+        "refreshToken"
+    } else {
+        "refresh_token"
+    };
+    if !is_envelope(auth, access_key) {
+        return false;
+    }
+    match auth.get(refresh_key) {
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(v @ Value::Object(_)) => v.get("$wbEncrypted").is_some(),
+        _ => false,
+    }
+}
+
+/// 选择可原样写回目标 `.info` 的官方快照：只要求 `workbuddy_auth` 是 uid 匹配的
+/// 原生加密信封快照。不再与明文链 `refreshedAt` 比较时间（两条 SSO 会话链互不
+/// 代表对方新旧，混比会让旧明文把原生快照顶掉）。
 pub fn restorable_snapshot_for_account(acc: &Value) -> Option<Value> {
     let uid = get_str(acc, "uid")?;
     let snapshot = acc.get("workbuddy_auth").filter(|v| v.is_object())?;
-    if snapshot_account_uid(snapshot).as_deref() != Some(uid.as_str()) {
+    if snapshot_account_uid(snapshot).as_deref() != Some(uid.as_str())
+        || !is_native_envelope_snapshot(snapshot)
+    {
         return None;
     }
-    let snapshot_time = snapshot_last_refresh_time(snapshot)?;
-    let account_time = parse_ts(acc.get("refreshedAt")).or_else(|| parse_ts(acc.get("createdAt")));
-    if account_time.is_some_and(|local| snapshot_time < local) {
-        return None;
-    }
-    snapshot_token_values(snapshot)?;
     Some(snapshot.clone())
 }
 
@@ -469,68 +426,27 @@ fn write_auth_root_at(path: &Path, session: &Value, expected_access: &Value) -> 
 }
 
 fn write_account_to_auth_file_at(acc: &Value, path: &Path) -> Result<(), String> {
+    let Some(snapshot) = restorable_snapshot_for_account(acc) else {
+        return Err(
+            "该账号没有可恢复的 WorkBuddy 原生加密登录快照；请先在 WorkBuddy 中正常登录该账号一次后再切换（未写入任何旧明文凭据）"
+                .to_string(),
+        );
+    };
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
 
     let existing = read_auth_file_at(path).unwrap_or_else(|| json!({}));
-    if let Some(snapshot) = restorable_snapshot_for_account(acc) {
-        let mut session = snapshot;
-        let merged = merge_snapshot_all_accounts(&session, &existing, acc);
-        session["allAccounts"] = json!(merged);
-        session["accounts"] = json!(merged);
-        let expected = session
-            .get("auth")
-            .and_then(|a| a.get("accessToken"))
-            .cloned()
-            .unwrap_or(Value::Null);
-        return write_auth_root_at(path, &session, &expected);
-    }
-    eprintln!(
-        "[auth] write_account: existing is_object={} allAccounts_len={}",
-        existing.is_object(),
-        existing
-            .get("allAccounts")
-            .and_then(|v| v.as_array())
-            .map(|a| a.len())
-            .unwrap_or(0)
-    );
-    let all_accounts = existing
-        .get("allAccounts")
+    let mut session = snapshot;
+    let merged = merge_snapshot_all_accounts(&session, &existing, acc);
+    session["allAccounts"] = json!(merged);
+    session["accounts"] = json!(merged);
+    let expected = session
+        .get("auth")
+        .and_then(|a| a.get("accessToken"))
         .cloned()
-        .or_else(|| existing.get("accounts").cloned())
-        .filter(|v| v.is_array())
-        .unwrap_or_else(|| json!([]));
-    let account_obj = build_account_obj(acc);
-    let auth_obj = build_auth_obj(acc);
-
-    // 把目标账号并入 allAccounts（去重：按 uid 或 id）
-    let target_uid = get_str(acc, "uid").unwrap_or_default();
-    let mut all: Vec<Value> = all_accounts.as_array().cloned().unwrap_or_default();
-    all.retain(|a| {
-        let primary = a
-            .get("uid")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                a.get("id")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-            })
-            .unwrap_or("");
-        primary != target_uid
-    });
-    all.push(account_obj.clone());
-    eprintln!("[auth] write_account: merged allAccounts len={}", all.len());
-
-    let session = json!({
-        "account": &account_obj,
-        "auth": &auth_obj,
-        "accounts": &all,
-        "allAccounts": &all,
-    });
-    let expected_token = auth_obj.get("accessToken").cloned().unwrap_or(Value::Null);
-    write_auth_root_at(path, &session, &expected_token)
+        .unwrap_or(Value::Null);
+    write_auth_root_at(path, &session, &expected)
 }
 
 /// 把本 App 刷新得到的新明文 token 写回当前活跃的 `.info`，避免 WorkBuddy 拿着旧
@@ -696,7 +612,7 @@ fn imported_account_from_root(root: Value, variant: WbVariant) -> Option<Value> 
 
     access_token.as_ref()?;
 
-    Some(json!({
+    let mut out = json!({
         "id": uuid::Uuid::new_v4().to_string(),
         "uid": uid,
         "nickname": nickname,
@@ -716,10 +632,14 @@ fn imported_account_from_root(root: Value, variant: WbVariant) -> Option<Value> 
         "domain": domain,
         "expiresAt": expires_at,
         "refreshExpiresAt": refresh_expires_at,
-        "auth_raw": root,
+        "auth_raw": root.clone(),
         "profile_raw": account_obj,
         "createdAt": now_ms(),
-    }))
+    });
+    if is_native_envelope_snapshot(&root) {
+        out["workbuddy_auth"] = root;
+    }
+    Some(out)
 }
 
 /// 字符串时间戳转 i64（数字原样保留，不做秒/毫秒换算）。
@@ -1183,33 +1103,64 @@ mod tests {
     }
 
     #[test]
-    fn switch_falls_back_to_plaintext_when_snapshot_is_unusable() {
-        let cases = [
-            // uid 不匹配
-            (json!("u-other"), 2000i64, 1000i64),
-            // 快照旧于账号库凭据
-            (json!("u-1"), 500i64, 1000i64),
+    fn switch_ignores_plain_refreshed_at_when_restoring_envelope_snapshot() {
+        let dir = TempAuthDir::new();
+        let path = dir.auth_path(WbVariant::Cn);
+        let envelope_at = json!({"$wbEncrypted": 1, "envelope": "enc-at"});
+        let envelope_rt = json!({"$wbEncrypted": 1, "envelope": "enc-rt"});
+        // 明文链 refreshedAt 远大于原生快照 lastRefreshTime 也不影响恢复原生信封。
+        let snapshot = sample_snapshot("u-1", envelope_at.clone(), envelope_rt.clone(), 2000);
+        let account = json!({
+            "uid": "u-1",
+            "access_token": "plain-at",
+            "refresh_token": "plain-rt",
+            "refreshedAt": 9_999_999,
+            "workbuddy_auth": snapshot,
+        });
+        write_account_to_auth_file_at(&account, &path).unwrap();
+        let root = read_auth_file_at(&path).unwrap();
+        assert_eq!(root["auth"]["accessToken"], envelope_at);
+        assert_eq!(root["auth"]["refreshToken"], envelope_rt);
+    }
+
+    #[test]
+    fn switch_rejects_plaintext_or_mismatched_snapshot_without_touching_file() {
+        let envelope_at = json!({"$wbEncrypted": 1, "envelope": "enc-at"});
+        let envelope_rt = json!({"$wbEncrypted": 1, "envelope": "enc-rt"});
+        let cases = vec![
+            // uid 不匹配的原生快照
+            sample_snapshot("u-other", envelope_at.clone(), envelope_rt.clone(), 2000),
+            // 明文快照（即便 uid 匹配、时间更新）也不得写入 .info
+            sample_snapshot("u-1", json!("snap-at"), json!("snap-rt"), 2000),
         ];
-        for (snapshot_uid, snapshot_time, account_time) in cases {
+        for snapshot in cases {
             let dir = TempAuthDir::new();
             let path = dir.auth_path(WbVariant::Cn);
-            let snapshot = sample_snapshot(
-                snapshot_uid.as_str().unwrap(),
-                json!("snap-at"),
-                json!("snap-rt"),
-                snapshot_time,
-            );
+            let original = json!({
+                "account": {"uid": "keep"},
+                "auth": {"accessToken": "keep-at", "refreshToken": "keep-rt"},
+            });
+            std::fs::write(&path, serde_json::to_string(&original).unwrap()).unwrap();
             let account = json!({
                 "uid": "u-1",
                 "access_token": "plain-at",
                 "refresh_token": "plain-rt",
-                "refreshedAt": account_time,
+                "refreshedAt": 9_999_999,
                 "workbuddy_auth": snapshot,
             });
-            write_account_to_auth_file_at(&account, &path).unwrap();
-            let root = read_auth_file_at(&path).unwrap();
-            assert_eq!(root["auth"]["accessToken"], "plain-at");
-            assert_eq!(root["auth"]["refreshToken"], "plain-rt");
+            assert!(write_account_to_auth_file_at(&account, &path).is_err());
+            assert_eq!(read_auth_file_at(&path).unwrap(), original);
         }
+
+        // 完全没有 workbuddy_auth、只有明文凭据时同样拒绝写入。
+        let dir = TempAuthDir::new();
+        let path = dir.auth_path(WbVariant::Cn);
+        let account = json!({
+            "uid": "u-1",
+            "access_token": "plain-at",
+            "refresh_token": "plain-rt",
+        });
+        assert!(write_account_to_auth_file_at(&account, &path).is_err());
+        assert!(!path.exists());
     }
 }

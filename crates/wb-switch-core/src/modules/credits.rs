@@ -858,6 +858,14 @@ async fn fetch_legacy_credit(account: &Value, now: i64) -> Value {
 }
 
 /// 旧接口响应 → 积分结果：成功走正常投影，失败带可读错误。
+const PLAIN_TOKEN_INVALID_MESSAGE: &str =
+    "明文凭据已被服务端判定失效（401），原生切号不受影响；如需积分/签到请用「扫码添加」重新获取明文凭据";
+
+/// 是否为明确的 HTTP 401/403 响应（不把业务文案里的「过期」等字样误判成网关鉴权失败）。
+fn is_http_unauthorized(response: &Value) -> bool {
+    matches!(response_code(response), Some(401) | Some(403))
+}
+
 fn legacy_credit_result(account: &Value, response: &Value, now: i64) -> Value {
     if is_success(response) && has_resource_accounts(response) {
         let resources = resource_accounts(response)
@@ -865,6 +873,9 @@ fn legacy_credit_result(account: &Value, response: &Value, now: i64) -> Value {
             .map(|resource| resource_summary(resource, now))
             .collect();
         return credit_result(account, resources, now);
+    }
+    if is_http_unauthorized(response) {
+        return credit_error_result(account, PLAIN_TOKEN_INVALID_MESSAGE.to_string());
     }
     json!({
         "ok": false,
@@ -936,6 +947,9 @@ fn credit_error_result(account: &Value, error: String) -> Value {
 /// 企业配额响应 → `CreditExpiry`（与个人版同形，多一个 `unlimited` 标记）。
 fn enterprise_credit_result(account: &Value, response: &Value, now: i64) -> Value {
     if !is_success(response) {
+        if is_http_unauthorized(response) {
+            return credit_error_result(account, PLAIN_TOKEN_INVALID_MESSAGE.to_string());
+        }
         return credit_error_result(account, response_error(response));
     }
     let Some(usage) = parse_enterprise_usage(response) else {

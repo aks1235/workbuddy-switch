@@ -167,6 +167,31 @@ pub fn display_value(acc: &Value, key: &str) -> Value {
     }
 }
 
+/// 状态栏当前登录账号的展示信息：nickname/email 为加密信封时，从账号库同 uid
+/// 记录借明文昵称/邮箱，避免顶部「当前账号」退化成一串裸 UID。
+pub fn current_session_display(auth: &Value) -> Value {
+    let acct = auth.get("account").cloned().unwrap_or_else(|| json!({}));
+    let uid = display_value(&acct, "uid");
+    let mut nickname = display_value(&acct, "nickname");
+    let mut email = display_value(&acct, "email");
+    let accounts = load_accounts();
+    let saved = uid
+        .as_str()
+        .and_then(|u| find_account_in(&accounts, u))
+        .unwrap_or_else(|| json!({}));
+    if nickname.is_null() {
+        nickname = get_str(&saved, "nickname")
+            .map(Value::String)
+            .unwrap_or(Value::Null);
+    }
+    if email.is_null() {
+        email = get_str(&saved, "email")
+            .map(Value::String)
+            .unwrap_or(Value::Null);
+    }
+    json!({ "uid": uid, "nickname": nickname, "email": email })
+}
+
 /// 字段值读取：接受明文字符串或 WorkBuddy 5.6 加密信封对象，其他类型返回 None。
 /// 信封在本机同一 keyblob 下可由 WorkBuddy 自行解密，导入与切换写回时需原样保留。
 /// 空白字符串按「没有值」处理（与 `get_str` 的空值语义一致）：否则 auth 文件里的
@@ -265,14 +290,31 @@ pub fn upsert_collected_account(accounts: &mut Vec<Value>, mut collected: Value)
         // —— 否则 UI 每次自动 importLocal 都会把扫码凭据冲掉，签到/积分等
         // 需要明文 token 的功能随之失效。明文过期后才放行信封接管。
         if is_envelope(&collected, "access_token") && has_unexpired_plain_token(existing) {
-            if get_str(existing, "id").is_some() {
-                return existing.clone();
-            }
-            // 凭据保护短路时也修复缺失的本地 id，但不动任何 token 或展示字段。
+            // 保留未到期明文 token 供签到/积分使用，但仍同步原生快照与可用展示字段，
+            // 避免快照停留旧会话、界面信息不刷新。
             let mut preserved = existing.clone();
-            preserved["id"] = get_str(&collected, "id")
-                .map(Value::String)
-                .unwrap_or_else(|| Value::String(uuid::Uuid::new_v4().to_string()));
+            if get_str(&preserved, "id").is_none() {
+                preserved["id"] = get_str(&collected, "id")
+                    .map(Value::String)
+                    .unwrap_or_else(|| Value::String(uuid::Uuid::new_v4().to_string()));
+            }
+            for key in ["nickname", "email", "enterpriseName"] {
+                if let Some(v) = collected.get(key).filter(|_| !is_envelope(&collected, key)) {
+                    preserved[key] = v.clone();
+                }
+            }
+            let target_uid = get_str(&preserved, "uid");
+            let live_snapshot = collected
+                .get("workbuddy_auth")
+                .or_else(|| collected.get("auth_raw"))
+                .filter(|s| crate::modules::auth_file::is_native_envelope_snapshot(s))
+                .filter(|s| {
+                    crate::modules::auth_file::snapshot_account_uid(s).is_some()
+                        && crate::modules::auth_file::snapshot_account_uid(s) == target_uid
+                });
+            if let Some(live_snapshot) = live_snapshot {
+                preserved["workbuddy_auth"] = live_snapshot.clone();
+            }
             accounts[first_index] = preserved.clone();
             return preserved;
         }
@@ -364,19 +406,11 @@ pub(crate) fn upsert_account_at(path: &Path, updated: &Value) -> std::io::Result
         .unwrap_or_else(|| updated.clone()))
 }
 
-fn account_timestamp(acc: &Value, keys: &[&str]) -> Option<i64> {
-    keys.iter().find_map(|key| match acc.get(*key) {
-        Some(Value::Number(n)) => n.as_i64(),
-        Some(Value::String(s)) => s.trim().parse::<i64>().ok(),
-        _ => None,
-    })
-}
-
-/// 把活跃 `.info` 的官方登录态快照保存到对应账号，并在快照更新时同步其中的明文凭据。
+/// 把活跃 `.info` 的原生加密信封快照保存到对应账号的 `workbuddy_auth`。
 ///
-/// 官方快照（可能含 WorkBuddy 刷新后的加密信封）单独存放在 `workbuddy_auth`，与给
-/// 本 App 签到 / 积分使用的明文凭据分开；只有快照时间不早于账号库凭据时间时才采用
-/// 明文 token，避免旧快照覆盖刚通过 OAuth 重新登录得到的明文凭据。
+/// 只接受 `auth.accessToken` 为 `$wbEncrypted` 信封的快照，绝不把明文 `.info`
+/// （例如外部工具写回的明文 token）收进 `workbuddy_auth`；原快照若是历史遗留的
+/// 明文快照则无条件用原生信封快照替换。明文凭据本身不因快照捕获而被改写。
 pub fn record_workbuddy_auth_snapshot_at(
     accounts_path: &Path,
     uid: &str,
@@ -386,7 +420,9 @@ pub fn record_workbuddy_auth_snapshot_at(
     if uid.is_empty() || !snapshot.is_object() {
         return Ok(false);
     }
-    if crate::modules::auth_file::snapshot_account_uid(snapshot).as_deref() != Some(uid) {
+    if !crate::modules::auth_file::is_native_envelope_snapshot(snapshot)
+        || crate::modules::auth_file::snapshot_account_uid(snapshot).as_deref() != Some(uid)
+    {
         return Ok(false);
     }
     let mut accounts = load_accounts_from_path(accounts_path);
@@ -399,21 +435,19 @@ pub fn record_workbuddy_auth_snapshot_at(
     let mut updated = accounts[index].clone();
     let snap_time =
         crate::modules::auth_file::snapshot_last_refresh_time(snapshot).unwrap_or_default();
+    let old_snapshot = updated.get("workbuddy_auth");
+    let old_is_native =
+        old_snapshot.is_some_and(crate::modules::auth_file::is_native_envelope_snapshot);
     let existing_snapshot_time = updated
         .get("workbuddy_auth")
         .and_then(crate::modules::auth_file::snapshot_last_refresh_time)
         .unwrap_or_default();
-    if snap_time >= existing_snapshot_time && updated.get("workbuddy_auth") != Some(snapshot) {
+    if (!old_is_native || snap_time >= existing_snapshot_time)
+        && updated.get("workbuddy_auth") != Some(snapshot)
+    {
         updated["workbuddy_auth"] = snapshot.clone();
     }
-    let local_time = account_timestamp(&updated, &["refreshedAt", "createdAt"]).unwrap_or_default();
-    if snap_time >= local_time {
-        if let Some(tokens) = crate::modules::auth_file::plain_tokens_from_auth_snapshot(snapshot) {
-            crate::modules::auth_file::apply_plain_auth_tokens(&mut updated, &tokens);
-        }
-    }
-    // 快照已新到可原样恢复（含原生登录的加密信封）时，账号库旧明文链的失效标记已经
-    // 过时：切换会优先用该快照恢复登录态，界面不应再显示「需重新登录 / 401」。
+    // 已有可恢复的原生快照时，旧明文链留下的 needs_relogin 不影响原生切换。
     if crate::modules::auth_file::restorable_snapshot_for_account(&updated).is_some() {
         if let Some(map) = updated.as_object_mut() {
             map.remove("needs_relogin");
@@ -1414,7 +1448,7 @@ mod tests {
         assert_eq!(saved[0]["refresh_token"], "plain-rt");
         assert_eq!(saved[0]["note"], "工作号");
 
-        // 更新的明文快照（同 uid）才同步账号库明文凭据，并保留展示字段。
+        // 明文快照不再收进 workbuddy_auth，也不改写明文凭据与快照时间。
         let plain = json!({
             "account": {"uid": "uid-1", "nickname": "User"},
             "auth": {
@@ -1424,13 +1458,28 @@ mod tests {
                 "expiresAt": 3_603_000
             }
         });
-        assert!(record_workbuddy_auth_snapshot_at(&path, "uid-1", &plain).unwrap());
+        assert!(!record_workbuddy_auth_snapshot_at(&path, "uid-1", &plain).unwrap());
         let saved = load_accounts_from_path(&path);
-        assert_eq!(saved[0]["workbuddy_auth"], plain);
-        assert_eq!(saved[0]["access_token"], "new-at");
-        assert_eq!(saved[0]["refresh_token"], "new-rt");
-        assert_eq!(saved[0]["refreshedAt"], 3000);
+        assert_eq!(saved[0]["workbuddy_auth"], encrypted);
+        assert_eq!(saved[0]["access_token"], "plain-at");
+        assert_eq!(saved[0]["refresh_token"], "plain-rt");
         assert_eq!(saved[0]["note"], "工作号");
+
+        // 历史遗留的明文 workbuddy_auth 可被新的原生加密快照无条件替换（即使明文快照时间戳更大）。
+        let mut legacy = load_accounts_from_path(&path);
+        legacy[0]["workbuddy_auth"] = plain.clone();
+        save_accounts_to_path(&path, &legacy).unwrap();
+        let older_encrypted = json!({
+            "account": {"uid": "uid-1"},
+            "auth": {
+                "accessToken": {"$wbEncrypted": 1, "envelope": "older-at"},
+                "refreshToken": {"$wbEncrypted": 1, "envelope": "older-rt"},
+                "lastRefreshTime": 1500
+            }
+        });
+        assert!(record_workbuddy_auth_snapshot_at(&path, "uid-1", &older_encrypted).unwrap());
+        let saved = load_accounts_from_path(&path);
+        assert_eq!(saved[0]["workbuddy_auth"], older_encrypted);
 
         // uid 不匹配的快照不写入。
         assert!(!record_workbuddy_auth_snapshot_at(&path, "uid-2", &plain).unwrap());
@@ -1466,16 +1515,19 @@ mod tests {
             })
         };
 
-        // 早于账号库本地时间的旧快照不能清除失效标记。
+        // 比已有原生快照时间更旧的快照不覆盖已有快照。
+        assert!(
+            record_workbuddy_auth_snapshot_at(&path, "uid-1", &encrypted_snapshot(3000)).unwrap()
+        );
         let _ = record_workbuddy_auth_snapshot_at(&path, "uid-1", &encrypted_snapshot(500));
         let saved = load_accounts_from_path(&path);
-        assert_eq!(saved[0]["needs_relogin"], true);
         assert_eq!(
-            saved[0]["needs_relogin_reason"],
-            "刷新失败(code=401): refresh token revoked"
+            saved[0]["workbuddy_auth"],
+            encrypted_snapshot(3000),
+            "旧原生快照不应覆盖较新的 workbuddy_auth"
         );
 
-        // 更新的原生加密快照可原样恢复：清除过期的重登标记，但不改写账号库明文凭据。
+        // 原生加密快照可原样恢复：清除过期的明文重登标记，但不改写账号库明文凭据。
         assert!(
             record_workbuddy_auth_snapshot_at(&path, "uid-1", &encrypted_snapshot(2000)).unwrap()
         );
@@ -1484,7 +1536,7 @@ mod tests {
         assert!(saved[0].get("needs_relogin_reason").is_none());
         assert_eq!(saved[0]["access_token"], "old-at");
         assert_eq!(saved[0]["refresh_token"], "old-rt");
-        assert_eq!(saved[0]["workbuddy_auth"], encrypted_snapshot(2000));
+        assert_eq!(saved[0]["workbuddy_auth"], encrypted_snapshot(3000));
 
         let _ = std::fs::remove_dir_all(&root);
     }

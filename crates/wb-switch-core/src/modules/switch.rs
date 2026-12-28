@@ -158,6 +158,14 @@ pub fn switch_account(
         account::find_account(account_id).ok_or_else(|| format!("账号不存在: {account_id}"))?;
     // 档位以账号自身为准：签名里的参数无法表达「用 A 档位操作 B 档位账号」。
     let variant = account::variant_of(&acc);
+    // 预检可恢复的原生加密快照：没有快照时在关闭 WorkBuddy 之前直接拒绝，
+    // 绝不回退写入账号库里的旧明文 token（旧 SSO 会话 401 会被 WorkBuddy 自动登出）。
+    if auth_file::restorable_snapshot_for_account(&acc).is_none() {
+        return Err(format!(
+            "账号「{}」没有可恢复的 WorkBuddy 原生加密登录快照；请先在 WorkBuddy 中正常登录该账号一次后再切换（本次未关闭 WorkBuddy、未修改登录态）",
+            account::account_display_name(&acc)
+        ));
+    }
     let backup = auth_file::backup_auth_file(variant);
 
     let mut copy_report: Option<Value> = None;

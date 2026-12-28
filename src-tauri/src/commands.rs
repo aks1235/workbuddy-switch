@@ -48,14 +48,7 @@ fn build_app_status(variant: WbVariant) -> AppStatus {
     // 自然节点捕获活跃 `.info` 快照：原生加密登录态入账号库，并清除过期的重登标记。
     account::capture_live_workbuddy_snapshot(variant);
     let auth = auth_file::read_auth_file(variant);
-    let current = auth.as_ref().map(|a| {
-        let acct = a.get("account").cloned().unwrap_or_else(|| json!({}));
-        json!({
-            "uid": account::display_value(&acct, "uid"),
-            "nickname": account::display_value(&acct, "nickname"),
-            "email": account::display_value(&acct, "email"),
-        })
-    });
+    let current = auth.as_ref().map(account::current_session_display);
     AppStatus {
         running: process::is_workbuddy_running(variant),
         auth_file: auth_file::auth_file_path(variant)
