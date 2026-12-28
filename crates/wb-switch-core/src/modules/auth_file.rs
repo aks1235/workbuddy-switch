@@ -691,42 +691,36 @@ mod tests {
     #[test]
     fn successful_auth_write_clears_only_target_logout_marker() {
         for variant in [WbVariant::Cn, WbVariant::Ai] {
-            for token in [
-                json!("test-access-token"),
-                json!({"$wbEncrypted": 1, "envelope": {"v": 1, "wrapped": "test"}}),
-            ] {
-                let dir = TempAuthDir::new();
-                let path = dir.auth_path(variant);
-                let marker = dir.marker_path(variant);
-                let other_variant = match variant {
-                    WbVariant::Cn => WbVariant::Ai,
-                    WbVariant::Ai => WbVariant::Cn,
-                };
-                let other_path = dir.auth_path(other_variant);
-                let other_marker = dir.marker_path(other_variant);
-                std::fs::write(&marker, "logged-out").unwrap();
-                std::fs::write(&other_marker, "other-logout").unwrap();
-                std::fs::write(&other_path, "other-session").unwrap();
-                let account = json!({"uid": "target", "access_token": token});
+            let token = json!({"$wbEncrypted": 1, "envelope": {"v": 1, "wrapped": "test"}});
+            let refresh = json!({"$wbEncrypted": 1, "envelope": "enc-rt"});
+            let dir = TempAuthDir::new();
+            let path = dir.auth_path(variant);
+            let marker = dir.marker_path(variant);
+            let other_variant = match variant {
+                WbVariant::Cn => WbVariant::Ai,
+                WbVariant::Ai => WbVariant::Cn,
+            };
+            let other_path = dir.auth_path(other_variant);
+            let other_marker = dir.marker_path(other_variant);
+            std::fs::write(&marker, "logged-out").unwrap();
+            std::fs::write(&other_marker, "other-logout").unwrap();
+            std::fs::write(&other_path, "other-session").unwrap();
+            let account = native_account("target", token.clone(), refresh);
 
-                write_account_to_auth_file_at(&account, &path).unwrap();
+            write_account_to_auth_file_at(&account, &path).unwrap();
 
-                assert!(
-                    !marker.exists(),
-                    "WorkBuddy 会忽略带退出标记的认证文件，切换成功必须清理标记"
-                );
-                let written = read_auth_file_at(&path).unwrap();
-                assert_eq!(written["auth"]["accessToken"], token);
-                assert_eq!(written["account"]["uid"], "target");
-                assert_eq!(
-                    std::fs::read_to_string(other_marker).unwrap(),
-                    "other-logout"
-                );
-                assert_eq!(
-                    std::fs::read_to_string(other_path).unwrap(),
-                    "other-session"
-                );
-            }
+            assert!(
+                !marker.exists(),
+                "WorkBuddy 会忽略带退出标记的认证文件，切换成功必须清理标记"
+            );
+            let written = read_auth_file_at(&path).unwrap();
+            assert_eq!(written["auth"]["accessToken"], token);
+            assert_eq!(written["account"]["uid"], "target");
+            assert_eq!(
+                std::fs::read_to_string(other_marker).unwrap(),
+                "other-logout"
+            );
+            assert_eq!(std::fs::read_to_string(other_path).unwrap(), "other-session");
         }
     }
 
@@ -734,14 +728,16 @@ mod tests {
     fn auth_write_without_logout_marker_remains_idempotent() {
         let dir = TempAuthDir::new();
         let path = dir.auth_path(WbVariant::Cn);
-        let account = json!({"uid": "target", "access_token": "test-access-token"});
+        let token = json!({"$wbEncrypted": 1, "envelope": "enc-at"});
+        let refresh = json!({"$wbEncrypted": 1, "envelope": "enc-rt"});
+        let account = native_account("target", token.clone(), refresh);
 
         write_account_to_auth_file_at(&account, &path).unwrap();
         write_account_to_auth_file_at(&account, &path).unwrap();
 
         assert!(!dir.marker_path(WbVariant::Cn).exists());
         let written = read_auth_file_at(&path).unwrap();
-        assert_eq!(written["auth"]["accessToken"], "test-access-token");
+        assert_eq!(written["auth"]["accessToken"], token);
         assert_eq!(written["allAccounts"].as_array().unwrap().len(), 1);
     }
 
@@ -766,7 +762,11 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         std::fs::write(path.join("keep"), "existing-data").unwrap();
         std::fs::write(&marker, "logged-out").unwrap();
-        let account = json!({"uid": "target", "access_token": "test-access-token"});
+        let account = native_account(
+            "target",
+            json!({"$wbEncrypted": 1, "envelope": "enc-at"}),
+            json!({"$wbEncrypted": 1, "envelope": "enc-rt"}),
+        );
 
         assert!(write_account_to_auth_file_at(&account, &path).is_err());
 
@@ -785,7 +785,11 @@ mod tests {
         // 用同名非空目录模拟无法 remove_file 的标记，不依赖平台权限行为。
         std::fs::create_dir(&marker).unwrap();
         std::fs::write(marker.join("keep"), "existing-data").unwrap();
-        let account = json!({"uid": "target", "access_token": "test-access-token"});
+        let account = native_account(
+            "target",
+            json!({"$wbEncrypted": 1, "envelope": "enc-at"}),
+            json!({"$wbEncrypted": 1, "envelope": "enc-rt"}),
+        );
 
         let error = write_account_to_auth_file_at(&account, &path).unwrap_err();
 
@@ -940,6 +944,22 @@ mod tests {
                 {"uid": uid, "nickname": "User"},
                 {"uid": "other", "nickname": "Other"}
             ],
+        })
+    }
+
+    fn native_account(uid: &str, access: Value, refresh: Value) -> Value {
+        json!({
+            "uid": uid,
+            "workbuddy_auth": {
+                "account": {"uid": uid, "nickname": "User"},
+                "auth": {
+                    "accessToken": access,
+                    "refreshToken": refresh,
+                    "lastRefreshTime": 2000,
+                },
+                "allAccounts": [{"uid": uid}],
+                "accounts": [{"uid": uid}],
+            }
         })
     }
 

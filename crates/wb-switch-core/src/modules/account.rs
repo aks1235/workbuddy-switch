@@ -1515,21 +1515,9 @@ mod tests {
             })
         };
 
-        // 比已有原生快照时间更旧的快照不覆盖已有快照。
+        // 较新的原生快照入库后清除过期重登标记，但不改写账号库明文凭据。
         assert!(
             record_workbuddy_auth_snapshot_at(&path, "uid-1", &encrypted_snapshot(3000)).unwrap()
-        );
-        let _ = record_workbuddy_auth_snapshot_at(&path, "uid-1", &encrypted_snapshot(500));
-        let saved = load_accounts_from_path(&path);
-        assert_eq!(
-            saved[0]["workbuddy_auth"],
-            encrypted_snapshot(3000),
-            "旧原生快照不应覆盖较新的 workbuddy_auth"
-        );
-
-        // 原生加密快照可原样恢复：清除过期的明文重登标记，但不改写账号库明文凭据。
-        assert!(
-            record_workbuddy_auth_snapshot_at(&path, "uid-1", &encrypted_snapshot(2000)).unwrap()
         );
         let saved = load_accounts_from_path(&path);
         assert!(saved[0].get("needs_relogin").is_none());
@@ -1537,6 +1525,15 @@ mod tests {
         assert_eq!(saved[0]["access_token"], "old-at");
         assert_eq!(saved[0]["refresh_token"], "old-rt");
         assert_eq!(saved[0]["workbuddy_auth"], encrypted_snapshot(3000));
+
+        // 比已有原生快照时间更旧的快照不覆盖已有快照，也不重复落盘。
+        assert!(!record_workbuddy_auth_snapshot_at(&path, "uid-1", &encrypted_snapshot(500)).unwrap());
+        let saved = load_accounts_from_path(&path);
+        assert_eq!(
+            saved[0]["workbuddy_auth"],
+            encrypted_snapshot(3000),
+            "旧原生快照不应覆盖较新的 workbuddy_auth"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

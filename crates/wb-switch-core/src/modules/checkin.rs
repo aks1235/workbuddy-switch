@@ -160,7 +160,10 @@ async fn checkin_request_once(path: &str, account: &Value, variant: WbVariant) -
             resp = http_request(&url, "POST", Some(json!({})), Some(&headers)).await;
         }
     }
-    if matches!(resp.get("code").and_then(Value::as_i64), Some(401) | Some(403)) {
+    if matches!(
+        resp.get("code").and_then(Value::as_i64),
+        Some(401) | Some(403)
+    ) {
         return json!({
             "code": 401,
             "message": "明文凭据已被服务端判定失效（401），原生切号不受影响；如需签到请用「扫码添加」更新明文凭据",
