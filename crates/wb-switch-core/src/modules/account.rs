@@ -1527,7 +1527,9 @@ mod tests {
         assert_eq!(saved[0]["workbuddy_auth"], encrypted_snapshot(3000));
 
         // 比已有原生快照时间更旧的快照不覆盖已有快照，也不重复落盘。
-        assert!(!record_workbuddy_auth_snapshot_at(&path, "uid-1", &encrypted_snapshot(500)).unwrap());
+        assert!(
+            !record_workbuddy_auth_snapshot_at(&path, "uid-1", &encrypted_snapshot(500)).unwrap()
+        );
         let saved = load_accounts_from_path(&path);
         assert_eq!(
             saved[0]["workbuddy_auth"],

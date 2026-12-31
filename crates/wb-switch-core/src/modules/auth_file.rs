@@ -720,7 +720,10 @@ mod tests {
                 std::fs::read_to_string(other_marker).unwrap(),
                 "other-logout"
             );
-            assert_eq!(std::fs::read_to_string(other_path).unwrap(), "other-session");
+            assert_eq!(
+                std::fs::read_to_string(other_path).unwrap(),
+                "other-session"
+            );
         }
     }
 
